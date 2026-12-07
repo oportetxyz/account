@@ -20,6 +20,17 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// `declare`, the batch's first call, proves the claims and checks every recipient, rate and
 /// per-send cap under the batch's own gas instead of the hook's 150,000 ceiling; `postCheck`
 /// counts the cap and refuses a batch whose `declare` did not run.
+/// @dev A drop is exact or refused: the amounts sum to the total, the approve is for exactly the
+/// total to the pinned GasliteDrop (the ETH form sends the sum as value), the balance drops by
+/// exactly the total, and no allowance to GasliteDrop is left after the account's reset.
+/// @dev Rates are signed once, at grant, so a grant ends at the key's expiry as installed, which
+/// must be set and at most `MAX_GRANT` out. Extending the key later does not extend the grant.
+/// @dev No signer sits in this policy's path, so the rule that a user can go without an Onramp
+/// signer holds by construction.
+/// @dev A token that is both an ERC-20 and an ERC-721 (ERC-404 style) answers like an ERC-20 and
+/// is not detected; keeping it out is the passkey's rating. The account's reset after its drop
+/// approves its id 0 to GasliteDrop, which stays inert: GasliteDrop pulls only from its caller,
+/// and the zero total drop that would pull id 0 is refused by the account.
 contract TransferPolicy is IPolicyHook {
     enum Period {
         Day,
@@ -165,6 +176,7 @@ contract TransferPolicy is IPolicyHook {
         _approve(keyHash, st.epoch, hashes);
     }
 
+    /// @dev Bumps the epoch, so every remembered contact, stored rate and approved drop dies.
     function onUninstall(bytes32 keyHash) external {
         _requireAdminContext();
         State storage st = states[msg.sender][keyHash];
@@ -225,6 +237,8 @@ contract TransferPolicy is IPolicyHook {
         }
     }
 
+    /// @dev Reads the batch's shape only, under the account's 150,000 gas: about 2.6k per USDC
+    /// send, so a batch holds at most 52 USDC sends or 91 native sends.
     function preCheck(bytes32 keyHash, address, uint256, ERC7821.Call[] calldata calls)
         external
         returns (bytes memory)
@@ -245,6 +259,7 @@ contract TransferPolicy is IPolicyHook {
         return abi.encode(entries, isDrop);
     }
 
+    /// @dev Counts what left the account against the cap, after the account's approval reset.
     function postCheck(bytes32 keyHash, bytes calldata hookData) external {
         uint256 base = _base();
         if (_tload(base + 1) != uint256(keyHash)) revert NotDeclared();
@@ -274,10 +289,12 @@ contract TransferPolicy is IPolicyHook {
         _count(st, usdc);
     }
 
+    /// @dev USDC base units counted in the current or last period.
     function spentOf(address account, bytes32 keyHash) external view returns (uint256) {
         return states[account][keyHash].spent;
     }
 
+    /// @dev Start of the UTC day or calendar month holding `timestamp`.
     function periodStart(Period period, uint256 timestamp) public pure returns (uint256) {
         if (period == Period.Day) return timestamp - (timestamp % 1 days);
         (uint256 year, uint256 month,) = DateTimeLib.timestampToDate(timestamp);
