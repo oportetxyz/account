@@ -1603,4 +1603,19 @@ contract TransferPolicyTest is BaseTest {
         _runAgent(dropBatch);
         assertEq(usdc.balanceOf(to[2]), 1e6);
     }
+
+    /// @dev A `balanceOf` that reverts or returns short is refused, never read as zero.
+    function testBalanceReadFailureRefused() public {
+        bytes memory read = abi.encodeWithSelector(0x70a08231, d.eoa);
+        vm.mockCallRevert(address(usdc), read, "");
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.BalanceUnread.selector, address(usdc))
+        );
+        vm.mockCall(address(usdc), read, abi.encodePacked(bytes16(0)));
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.BalanceUnread.selector, address(usdc))
+        );
+    }
 }

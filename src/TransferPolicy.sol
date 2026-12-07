@@ -98,6 +98,8 @@ contract TransferPolicy is IPolicyHook {
     error AllowanceLeft(address token);
     /// @dev `preCheck` called outside the account's hooked batch for the key.
     error NotHooked();
+    /// @dev The token's `balanceOf` failed or returned fewer than 32 bytes.
+    error BalanceUnread(address token);
 
     address public constant NATIVE = address(0);
     /// @dev Four entries keep `hookData` at 480 bytes, under the account's 512-byte cap.
@@ -471,9 +473,13 @@ contract TransferPolicy is IPolicyHook {
         if (ok) amount = abi.decode(r, (uint256));
     }
 
-    function _balance(address token) internal view returns (uint256) {
+    /// @dev Refused when a token's `balanceOf` fails or returns short, so a broken or starved
+    /// read never counts as zero.
+    function _balance(address token) internal view returns (uint256 amount) {
         if (token == NATIVE) return msg.sender.balance;
-        return SafeTransferLib.balanceOf(token, msg.sender);
+        bool ok;
+        (ok, amount) = SafeTransferLib.checkBalanceOf(token, msg.sender);
+        if (!ok) revert BalanceUnread(token);
     }
 
     function _approve(bytes32 keyHash, uint256 epoch, bytes32[] memory hashes) internal {
