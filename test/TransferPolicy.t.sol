@@ -564,8 +564,8 @@ contract TransferPolicyTest is BaseTest {
         assertEq(_spent(), 50e6);
         assertEq(usdc.allowance(d.eoa, address(drop)), 0);
         assertEq(usdc.balanceOf(address(drop)), 0);
-        assertFalse(
-            policy.drops(d.eoa, k.keyHash, _epoch(), policy.dropHash(address(usdc), to, amounts))
+        assertEq(
+            policy.drops(d.eoa, k.keyHash, _epoch(), policy.dropHash(address(usdc), to, amounts)), 0
         );
     }
 
@@ -1015,6 +1015,30 @@ contract TransferPolicyTest is BaseTest {
             _dropCalls(address(usdc), to, amounts), _sel(TransferPolicy.DropNotApproved.selector)
         );
         assertEq(_spent(), 3e6);
+    }
+
+    /// @dev Each approval of a list is one use: the same list approved twice runs twice, and
+    /// a later approval adds to what is left. (Audit round 2, A5 lane,
+    /// `testA5SameListApprovedTwiceRunsOnce`.)
+    function testSameListApprovedTwiceRunsTwice() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        bytes32 h = policy.dropHash(address(usdc), to, amounts);
+        bytes32[] memory hs = new bytes32[](2);
+        hs[0] = h;
+        hs[1] = h;
+        _approveDrops(hs);
+        assertEq(policy.drops(d.eoa, k.keyHash, _epoch(), h), 2);
+        _runAgent(_dropCalls(address(usdc), to, amounts));
+        _approveDrop(address(usdc), to, amounts);
+        assertEq(policy.drops(d.eoa, k.keyHash, _epoch(), h), 2);
+        _runAgent(_dropCalls(address(usdc), to, amounts));
+        _runAgent(_dropCalls(address(usdc), to, amounts));
+        assertEq(policy.drops(d.eoa, k.keyHash, _epoch(), h), 0);
+        _agentReverts(
+            _dropCalls(address(usdc), to, amounts), _sel(TransferPolicy.DropNotApproved.selector)
+        );
+        assertEq(usdc.balanceOf(to[0]), 3e6);
+        assertEq(_spent(), 9e6);
     }
 
     /// @dev A total above the sum leaves tokens in GasliteDrop for its next caller.
@@ -1615,8 +1639,8 @@ contract TransferPolicyTest is BaseTest {
         _keyReverts(k2, _one(c), _sel(TransferPolicy.NotHooked.selector));
         _rootReverts(_one(c), _sel(TransferPolicy.NotHooked.selector));
 
-        assertTrue(
-            policy.drops(d.eoa, k.keyHash, _epoch(), policy.dropHash(address(usdc), to, amounts))
+        assertEq(
+            policy.drops(d.eoa, k.keyHash, _epoch(), policy.dropHash(address(usdc), to, amounts)), 1
         );
         _runAgent(dropBatch);
         assertEq(usdc.balanceOf(to[2]), 1e6);

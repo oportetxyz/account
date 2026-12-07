@@ -136,10 +136,11 @@ contract TransferPolicy is IPolicyHook {
         address account
             => mapping(bytes32 keyHash => mapping(uint256 epoch => mapping(address => uint256)))
     ) public rates;
-    /// @dev Drop lists the passkey approved, by `dropHash`; each is spent by one use.
+    /// @dev Uses left of each drop list the passkey approved, by `dropHash`: one per approval,
+    /// one spent per drop.
     mapping(
         address account
-            => mapping(bytes32 keyHash => mapping(uint256 epoch => mapping(bytes32 => bool)))
+            => mapping(bytes32 keyHash => mapping(uint256 epoch => mapping(bytes32 => uint256)))
     ) public drops;
     mapping(address account => mapping(bytes32 keyHash => Grant)) public grants;
 
@@ -384,7 +385,7 @@ contract TransferPolicy is IPolicyHook {
 
     /// @dev `[declare, token.approve(DROP, total), DROP.airdropERC20(token, to, amounts,
     /// total)]`, or `[declare, DROP.airdropETH{value: total}(to, amounts)]`, for a list the
-    /// passkey approved and that is not used yet. Recipients are not checked one by one: the
+    /// passkey approved and that has a use left. Recipients are not checked one by one: the
     /// passkey approved the list itself.
     function _preDrop(bytes32 keyHash, State memory st, ERC7821.Call[] calldata calls, uint256 base)
         internal
@@ -409,9 +410,9 @@ contract TransferPolicy is IPolicyHook {
     }
 
     function _useDrop(bytes32 keyHash, uint256 epoch, bytes32 h) internal {
-        mapping(bytes32 => bool) storage approved = drops[msg.sender][keyHash][epoch];
-        if (!approved[h]) revert DropNotApproved();
-        approved[h] = false;
+        mapping(bytes32 => uint256) storage left = drops[msg.sender][keyHash][epoch];
+        if (left[h] == 0) revert DropNotApproved();
+        --left[h];
     }
 
     /// @dev Reads the lists in place: `abi.decode` copies them to memory at about 700 gas a
@@ -489,7 +490,7 @@ contract TransferPolicy is IPolicyHook {
 
     function _approve(bytes32 keyHash, uint256 epoch, bytes32[] memory hashes) internal {
         for (uint256 k; k < hashes.length; ++k) {
-            drops[msg.sender][keyHash][epoch][hashes[k]] = true;
+            ++drops[msg.sender][keyHash][epoch][hashes[k]];
         }
     }
 
