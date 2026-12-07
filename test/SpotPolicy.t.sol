@@ -14,7 +14,8 @@ import {
     RebasingToken,
     MockNFT,
     LiarToken,
-    MockVault
+    MockVault,
+    MockNFTNo165
 } from "./utils/mocks/MockSpotTokens.sol";
 
 /// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
@@ -1215,6 +1216,146 @@ contract SpotPolicyTest is BaseTest {
             )
         );
         _agentReverts(_one(c[3]), _sel(SpotPolicy.BadShape.selector));
+    }
+
+    // ─── An ERC-721 that does not answer ERC-165 ───────────────────────
+
+    MockNFTNo165 bare;
+
+    /// @dev The account holds ids 0 and 7 of an ERC-721 that SpotPolicy cannot recognise.
+    function _bareNft() internal {
+        bare = new MockNFTNo165();
+        bare.mint(d.eoa, 0);
+        bare.mint(d.eoa, 7);
+    }
+
+    /// @dev Reinstalls the grant with the bare NFT allowed in the given list mode, and, when
+    /// `handedOver`, two of its units at 100 USDC in the holdings book.
+    function _grantBare(bool listIsAllow, bool handedOver) internal {
+        delete seeds;
+        seeds.push(SpotPolicy.Holding(address(weth), 10e18, 33_333e6));
+        if (handedOver) seeds.push(SpotPolicy.Holding(address(bare), 2, 100e6));
+        address listed = listIsAllow ? address(bare) : address(pepe);
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, listIsAllow, listed))
+            )
+        );
+    }
+
+    /// @dev Sells token `id` for 100 USDC: `approve(router, id)`, then the router pulls `id`.
+    function _bareSell(uint256 id) internal returns (SwapArgs memory a) {
+        a = _fair(address(bare), id, address(usdc), 100e6);
+    }
+
+    /// @dev Buys token `id` for 100 USDC; the balance moves by one, so the floor is one.
+    function _bareBuy(uint256 id) internal returns (SwapArgs memory a) {
+        a = _fair(address(usdc), 100e6, address(bare), id);
+        a.declaredMin = 1;
+        a.attestedMin = 1;
+    }
+
+    /// @dev The router is left approved for id 0 and can take it; nobody else can.
+    function _idZeroLeftToRouter() internal {
+        assertEq(bare.getApproved(0), address(router));
+        vm.prank(ATTACKER);
+        vm.expectRevert();
+        bare.transferFrom(d.eoa, ATTACKER, 0);
+        vm.prank(address(router));
+        bare.transferFrom(d.eoa, ATTACKER, 0);
+        assertEq(bare.ownerOf(0), ATTACKER);
+    }
+
+    /// @dev Outside the grant's list the token is refused in either mode.
+    function testBareNftOutsideTheListRefused() public {
+        _bareNft();
+        bytes memory refused =
+            abi.encodeWithSelector(SpotPolicy.TokenNotAllowed.selector, address(bare));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, true, address(pepe)))
+            )
+        );
+        _swapReverts(_bareSell(7), refused);
+        _swapReverts(_bareBuy(9), refused);
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(bare)))
+            )
+        );
+        _swapReverts(_bareSell(7), refused);
+        _swapReverts(_bareBuy(9), refused);
+    }
+
+    /// @dev A buy approves only USDC, so no reset touches the NFT. It goes through and books
+    /// one unit at the USDC paid, in either list mode.
+    function testBareNftBuy() public {
+        _bareNft();
+        for (uint256 m; m < 2; ++m) {
+            _grantBare(m == 0, false);
+            _swap(_bareBuy(9 + m));
+            (, uint128 units, uint64 cost) = _row(address(bare));
+            assertEq(units, 1);
+            assertEq(cost, 100e6);
+            assertEq(bare.getApproved(0), address(0));
+            assertEq(usdc.allowance(d.eoa, address(router)), 0);
+        }
+    }
+
+    /// @dev Not in the book: the sell moves one unit the row does not hold, refused in
+    /// `postCheck`, which undoes the batch and the reset. Id 0 itself is a zero approve.
+    function testBareNftSellNotHandedOver() public {
+        _bareNft();
+        for (uint256 m; m < 2; ++m) {
+            _grantBare(m == 0, false);
+            _swapReverts(
+                _bareSell(7), abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(bare))
+            );
+            _swapReverts(_bareSell(0), _sel(GuardedExecutor.ZeroApproval.selector));
+            assertEq(bare.ownerOf(7), d.eoa);
+            assertEq(bare.getApproved(0), address(0));
+        }
+    }
+
+    /// @dev Handed over in the book (two units): selling id 7 goes through, since the balance
+    /// moves by one unit, within `amountIn` (7) and within the row. The account's reset then
+    /// calls `approve(router, 0)`, which approves id 0, and the approval stands.
+    function testBareNftSellHandedOverLeavesIdZero() public {
+        for (uint256 m; m < 2; ++m) {
+            _bareNft();
+            _grantBare(m == 0, true);
+            _swapReverts(_bareSell(0), _sel(GuardedExecutor.ZeroApproval.selector));
+            _swap(_bareSell(7));
+            assertEq(bare.ownerOf(7), address(router));
+            (, uint128 units,) = _row(address(bare));
+            assertEq(units, 1);
+            _idZeroLeftToRouter();
+        }
+    }
+
+    /// @dev Bought into the book (one unit), then sold: the same id 0 approval stands.
+    function testBareNftBoughtThenSoldLeavesIdZero() public {
+        for (uint256 m; m < 2; ++m) {
+            _bareNft();
+            _grantBare(m == 0, false);
+            _swap(_bareBuy(9));
+            _swap(_bareSell(7));
+            _idZeroLeftToRouter();
+        }
+    }
+
+    /// @dev If the account does not hold id 0, the reset's `approve(router, 0)` reverts in the
+    /// token and takes the batch with it.
+    function testBareNftSellWithoutIdZeroRefused() public {
+        bare = new MockNFTNo165();
+        bare.mint(address(0xdead), 0);
+        bare.mint(d.eoa, 7);
+        _grantBare(false, true);
+        _swapReverts(_bareSell(7), _sel(SafeTransferLib.ApproveFailed.selector));
+        assertEq(bare.ownerOf(7), d.eoa);
     }
 
     // ─── The user's own signer ──────────────────────────────────────────

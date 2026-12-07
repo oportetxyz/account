@@ -109,6 +109,13 @@ contract MockNFT is ERC721 {
     }
 }
 
+/// @dev An ERC-721 that does not answer ERC-165, so an interface probe cannot tell it apart.
+contract MockNFTNo165 is MockNFT {
+    function supportsInterface(bytes4) public pure override returns (bool) {
+        return false;
+    }
+}
+
 /// @dev Reports a balance that only goes up when the router "mints" to it.
 contract LiarToken {
     uint256 public lie;
