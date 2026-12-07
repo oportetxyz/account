@@ -147,7 +147,8 @@ contract SlotProxy {
     }
 }
 
-contract TransferPolicyTest is BaseTest {
+/// @dev The grant, tree, batch and drop helpers, shared with the invariant tests.
+abstract contract TransferPolicyBase is BaseTest {
     struct L {
         address a;
         uint128 r;
@@ -185,7 +186,7 @@ contract TransferPolicyTest is BaseTest {
     PassKey k;
     L[] tree;
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         vm.warp(T0 + 12 hours);
         usdc = new MockPaymentToken();
@@ -592,7 +593,9 @@ contract TransferPolicyTest is BaseTest {
         }
         return _dropCalls(token, to, amounts, total, total);
     }
+}
 
+contract TransferPolicyTest is TransferPolicyBase {
     // ─── What works ─────────────────────────────────────────────────────
 
     function testSendsToContactsCountAtGrantRates() public {
