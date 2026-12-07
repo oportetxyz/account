@@ -20,6 +20,9 @@ interface IPolicyHook {
     /// @dev Called by the account before a batch signed by `keyHash`, with capped gas.
     /// `msgSender` and `value` are the account's own `msg.sender` and `msg.value`.
     /// Reverts to refuse the batch. Returns at most 512 bytes, handed back to `postCheck`.
+    /// After the batch the account resets every non-zero `approve(spender, amount)` in it with
+    /// `approve(spender, 0)`. On an ERC-721 that call approves token id 0 to the spender, so a
+    /// policy that lets an `approve` through must refuse it when the target is an ERC-721.
     function preCheck(
         bytes32 keyHash,
         address msgSender,
