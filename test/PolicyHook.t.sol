@@ -125,6 +125,14 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, _signedByAgent(calls, d.d.getNonce(0)));
     }
 
+    function _rootReverts(ERC7821.Call[] memory calls, bytes4 err) internal {
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(calls, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(calls, nonce))));
+        vm.expectRevert(err);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+    }
+
     /// @dev Builds and signs first: expectRevert binds to the next call, and building reads views.
     function _agentReverts(ERC7821.Call[] memory calls, bytes memory err) internal {
         bytes memory data = _signedByAgent(calls, d.d.getNonce(0));
@@ -191,7 +199,7 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         assertEq(rec.uninstalls(), 0);
     }
 
-    function testReplaceAndRemoveUninstallTheOldPolicy() public {
+    function testReplaceUninstallsTheOldPolicy() public {
         _runRoot(d, _one(_install(address(rec), "")));
 
         vm.expectEmit(true, true, true, true, d.eoa);
@@ -199,13 +207,41 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         _runRoot(d, _one(_install(address(open), "")));
         assertEq(rec.uninstalls(), 1);
         assertEq(d.d.policyOf(k.keyHash), address(open));
+    }
+
+    /// @dev Removing a policy while its key lives would leave a plain key holding the grant's
+    /// scopes. A policy leaves only with its key, through `revoke`; with no policy set, zero is
+    /// refused too.
+    function testRemovingAPolicyRefused() public {
+        _rootReverts(_one(_install(address(0), "")), GuardedExecutor.PolicyRequired.selector);
 
         _runRoot(d, _one(_install(address(rec), "")));
-        vm.expectEmit(true, true, true, true, d.eoa);
-        emit PolicySet(k.keyHash, address(0));
-        _runRoot(d, _one(_install(address(0), "")));
-        assertEq(rec.uninstalls(), 2);
+        _rootReverts(_one(_install(address(0), "")), GuardedExecutor.PolicyRequired.selector);
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+        assertEq(rec.uninstalls(), 0);
+    }
+
+    /// @dev `revoke` takes the policy with the key without calling `onUninstall`, so no policy
+    /// can block it. The key's storage seed moves, so the same key authorized again starts with
+    /// no policy, no scopes and no entries, and its batches no longer reach the old policy.
+    function testRevokeTakesThePolicyWithTheKey() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        rec.refuse(true, true, true);
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(0), 0, abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash)
+                )
+            )
+        );
         assertEq(d.d.policyOf(k.keyHash), address(0));
+        assertEq(rec.uninstalls(), 0);
+
+        _runRoot(d, _grantCalls());
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+        _runAgent(_one(_target("plain")));
+        assertEq(rec.preHash(), bytes32(0));
     }
 
     function testSetPolicyOnlyBySelf() public {
@@ -243,8 +279,16 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         c[0].to = d.eoa;
         _agentReverts(c, _sel(GuardedExecutor.PolicyForbidden.selector));
 
-        // Control: the same call scope with no policy reaches the setter.
-        _runRoot(d, _one(_install(address(0), "")));
+        // Control: the same key, revoked and authorized again with the call scope and no
+        // policy, reaches the setter.
+        ERC7821.Call[] memory g = _grantCalls();
+        ERC7821.Call[] memory again = new ERC7821.Call[](g.length + 2);
+        again[0].data = abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash);
+        for (uint256 i; i < g.length; ++i) {
+            again[i + 1] = g[i];
+        }
+        again[g.length + 1] = _scope(d.eoa, _ANY_FN_SEL);
+        _runRoot(d, again);
         c[0].data = abi.encodeWithSelector(
             GuardedExecutor.setSpendLimit.selector,
             k.keyHash,
@@ -489,8 +533,8 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         uint256 before = usdc.balanceOf(address(0xb0b));
         _runRoot(d, _one(_transferCall(address(usdc), address(0xb0b), 1)));
         assertEq(usdc.balanceOf(address(0xb0b)), before + 1);
-        _runRoot(d, _one(_install(address(0), "")));
-        assertEq(d.d.policyOf(k.keyHash), address(0));
+        _runRoot(d, _one(_install(address(open), "")));
+        assertEq(d.d.policyOf(k.keyHash), address(open));
     }
 
     // ─── The fee path ───────────────────────────────────────────────────

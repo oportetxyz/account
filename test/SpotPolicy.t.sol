@@ -972,7 +972,7 @@ contract SpotPolicyTest is BaseTest {
         );
     }
 
-    function testRevokedPolicyCanBeRemovedAndPasskeyWorks() public {
+    function testRevokedPolicyLeavesWithTheKeyAndPasskeyWorks() public {
         vm.prank(REVOKER);
         policy.revoke();
 
@@ -985,7 +985,14 @@ contract SpotPolicyTest is BaseTest {
         vm.expectRevert(SpotPolicy.PolicyRevoked.selector);
         d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
 
-        _runRoot(d, _one(_install(address(0), "")));
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(0), 0, abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash)
+                )
+            )
+        );
         assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
 
         _runRoot(
@@ -1095,11 +1102,20 @@ contract SpotPolicyTest is BaseTest {
         assertEq(nft.getApproved(0), address(0));
     }
 
-    function testApprovalsWithPolicyRemoved() public {
-        ERC7821.Call[] memory c = _approvals();
-        _runRoot(d, _one(_install(address(0), "")));
-        _approvalsRefusedWithoutEntries(c, 0);
-        _nftIdZeroRefused(c[3]);
+    /// @dev Review PoC: "stop the agent" done as a policy removal would leave the key with the
+    /// grant's scopes and let the router pull an allowance the user gave it outside the grant.
+    /// The removal is refused, so the policy still bounds the key.
+    function testPolicyRemovalRefused() public {
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0].to = address(weth);
+        c[0].data = abi.encodeWithSelector(0x095ea7b3, address(router), 10e18);
+        c[1] = _install(address(0), "");
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(c, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(c, nonce))));
+        vm.expectRevert(GuardedExecutor.PolicyRequired.selector);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(policy));
     }
 
     function testApprovalsWithPolicyNeverSet() public {
@@ -1128,13 +1144,32 @@ contract SpotPolicyTest is BaseTest {
         assertEq(nft.getApproved(0), address(0));
     }
 
+    /// @dev The key revoked and authorized again with the grant's call scopes and the fee entry
+    /// but no policy: what the scopes are worth on a plain key, since a policy can no longer be
+    /// removed from a live key.
+    function _grantScopesWithoutPolicy() internal {
+        ERC7821.Call[] memory g = _grantCalls(SpotPolicy.Period.Day, 250e6, address(policy));
+        g[4].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            k.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            FEE_CAP
+        );
+        ERC7821.Call[] memory c = new ERC7821.Call[](6);
+        c[0].data = abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash);
+        for (uint256 i; i < 5; ++i) {
+            c[i + 1] = g[i];
+        }
+        _runRoot(d, c);
+    }
+
     /// @dev With only the fee entry left, an approval of USDC is spending against it: an
     /// approval alone burns the day's entry (and is revoked after the batch), and the standing
     /// router grant can move up to the entry to anyone. Nothing beyond the entry gets through.
     function testApprovalsWithFeeEntryOnly() public {
         ERC7821.Call[] memory c = _approvals();
-        _grantPaidFallback();
-        _runRoot(d, _one(_install(address(0), "")));
+        _grantScopesWithoutPolicy();
 
         bytes memory over =
             abi.encodeWithSelector(GuardedExecutor.ExceededSpendLimit.selector, address(usdc));
@@ -1789,8 +1824,6 @@ contract SpotPolicyTest is BaseTest {
 
         _runRoot(d, _one(_transferCall(address(usdc), address(0xb0b), 1)));
         assertEq(usdc.balanceOf(address(0xb0b)), err == bytes4(0) ? 2 : 1);
-        _runRoot(d, _one(_install(address(0), "")));
-        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
         _runRoot(
             d,
             _one(

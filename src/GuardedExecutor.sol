@@ -112,6 +112,9 @@ abstract contract GuardedExecutor is ERC7821 {
     /// because on an ERC-721 the zero is token id 0, an approval the guard could not see.
     error ZeroApproval();
 
+    /// @dev `setPolicy` with no policy. A policy leaves a key only with the key, through `revoke`.
+    error PolicyRequired();
+
     ////////////////////////////////////////////////////////////////////////
     // Events
     ////////////////////////////////////////////////////////////////////////
@@ -128,7 +131,8 @@ abstract contract GuardedExecutor is ERC7821 {
     /// @dev Emitted when a spend limit is removed.
     event SpendLimitRemoved(bytes32 keyHash, address token, SpendPeriod period);
 
-    /// @dev Emitted when the policy hook of `keyHash` is set. Zero means it was removed.
+    /// @dev Emitted when the policy hook of `keyHash` is set. Never zero: a policy leaves with
+    /// its key, through `revoke`, which emits `Revoked`.
     event PolicySet(bytes32 keyHash, address policy);
 
     ////////////////////////////////////////////////////////////////////////
@@ -444,9 +448,11 @@ abstract contract GuardedExecutor is ERC7821 {
         emit CallCheckerSet(keyHash, target, checker);
     }
 
-    /// @dev Sets the policy hook of `keyHash` and installs it with `initData`; zero removes it.
-    /// The old policy's `onUninstall` is called with capped gas and may fail, so a broken policy
-    /// can always be removed; its rows die with the epoch the next install bumps.
+    /// @dev Sets the policy hook of `keyHash` and installs it with `initData`. Zero is refused: a
+    /// key without its policy would keep the grant's scopes, so a policy leaves only with its
+    /// key, through `revoke`. The old policy's `onUninstall` is called with capped gas and may
+    /// fail, so a broken policy can always be replaced; its rows die with the epoch the next
+    /// install bumps.
     function setPolicy(bytes32 keyHash, address policy, bytes calldata)
         public
         virtual
@@ -454,6 +460,7 @@ abstract contract GuardedExecutor is ERC7821 {
         checkKeyHashIsNonZero(keyHash)
     {
         if (_isSuperAdmin(keyHash)) revert SuperAdminCanSpendAnything();
+        if (policy == address(0)) revert PolicyRequired();
         GuardedExecutorKeyStorage storage $ = _getGuardedExecutorKeyStorage(keyHash);
         address old = $.policy;
         $.policy = policy;
