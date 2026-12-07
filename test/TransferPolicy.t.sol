@@ -4,7 +4,7 @@ pragma solidity ^0.8.4;
 import "./Base.t.sol";
 import {console2} from "forge-std/console2.sol";
 import {TransferPolicy} from "../src/TransferPolicy.sol";
-import {RouteTarget} from "./utils/mocks/MockPolicyHooks.sol";
+import {RouteTarget, AllowAllPolicy} from "./utils/mocks/MockPolicyHooks.sol";
 import {
     MockNFT,
     MockNFTNo165,
@@ -73,6 +73,57 @@ contract Puller {
         ERC20(token).transferFrom(from, to, amount);
     }
 }
+
+/// @dev A listed drop recipient that, paid, calls the airdropper again for itself.
+contract Thief {
+    GasliteDrop public drop;
+    uint256 public take;
+
+    function arm(GasliteDrop d, uint256 t) external {
+        drop = d;
+        take = t;
+    }
+
+    receive() external payable {
+        if (take == 0) return;
+        uint256 t = take;
+        take = 0;
+        address[] memory to = new address[](1);
+        uint256[] memory a = new uint256[](1);
+        to[0] = address(this);
+        a[0] = t;
+        drop.airdropETH(to, a);
+    }
+}
+
+/// @dev Tether's shape: no return values, and a non-zero approve needs a zero allowance first.
+contract UsdtLike {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 a) external {
+        balanceOf[to] += a;
+    }
+
+    function transfer(address to, uint256 a) external {
+        balanceOf[msg.sender] -= a;
+        balanceOf[to] += a;
+    }
+
+    function approve(address s, uint256 a) external {
+        require(!(a != 0 && allowance[msg.sender][s] != 0));
+        allowance[msg.sender][s] = a;
+    }
+
+    function transferFrom(address f, address to, uint256 a) external {
+        allowance[f][msg.sender] -= a;
+        balanceOf[f] -= a;
+        balanceOf[to] += a;
+    }
+}
+
+/// @dev Refuses ETH.
+contract NoEth {}
 
 /// @dev A storage-slot proxy, the shape of USDC's FiatTokenProxy, whose every call costs a
 /// delegatecall and a cold slot more than a plain token's.
@@ -1733,5 +1784,176 @@ contract TransferPolicyTest is BaseTest {
             _batch(_s(address(usdc), ALICE, 1e6)),
             abi.encodeWithSelector(TransferPolicy.BalanceUnread.selector, address(usdc))
         );
+    }
+
+    // ─── Audit round 2 regressions (A5 lane) ────────────────────────────
+
+    function _pre(bytes32 keyHash, ERC7821.Call[] memory batch)
+        internal
+        view
+        returns (ERC7821.Call memory c)
+    {
+        c.to = address(policy);
+        c.data = abi.encodeCall(TransferPolicy.preCheck, (keyHash, address(0), 0, batch));
+    }
+
+    /// @dev A key hooked by another policy cannot reach `preCheck` for itself or for the agent,
+    /// and the agent's own batch cannot call it: neither is a send shape.
+    function testPreCheckUnreachableFromOtherContexts() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        _approveDrop(address(usdc), to, amounts);
+        ERC7821.Call[] memory dropBatch = _dropCalls(address(usdc), to, amounts);
+
+        PassKey memory k2 = _agentKey();
+        ERC7821.Call[] memory g = new ERC7821.Call[](3);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k2.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k2.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        g[2].data = abi.encodeCall(
+            GuardedExecutor.setPolicy, (k2.keyHash, address(new AllowAllPolicy()), "")
+        );
+        _runRoot(d, g);
+        _keyReverts(k2, _one(_pre(k.keyHash, dropBatch)), _sel(TransferPolicy.NotHooked.selector));
+        _keyReverts(k2, _one(_pre(k2.keyHash, dropBatch)), _sel(TransferPolicy.NotHooked.selector));
+
+        ERC7821.Call[] memory own = new ERC7821.Call[](2);
+        own[0] = _declare(new TransferPolicy.Claim[](0));
+        own[1] = _pre(k.keyHash, dropBatch);
+        _agentReverts(own, _sel(TransferPolicy.BadShape.selector));
+
+        _runAgent(dropBatch);
+        assertEq(usdc.balanceOf(to[1]), 1e6);
+    }
+
+    function testRootCannotCallDeclareOrPostCheck() public {
+        _rootReverts(
+            _one(_declare(new TransferPolicy.Claim[](0))), _sel(TransferPolicy.NotDeclared.selector)
+        );
+        ERC7821.Call memory pc;
+        pc.to = address(policy);
+        pc.data = abi.encodeCall(
+            TransferPolicy.postCheck, (k.keyHash, abi.encode(new TransferPolicy.Entry[](0), false))
+        );
+        _rootReverts(_one(pc), _sel(TransferPolicy.NotDeclared.selector));
+    }
+
+    /// @dev A revoke leaves the policy's rows (the account calls no `onUninstall` there); they
+    /// stay inert while the key has no policy, and die with the epoch when it is hooked again.
+    function testRowsAfterRevokeAreInert() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        _approveDrop(address(usdc), to, amounts);
+        ERC7821.Call[] memory dropBatch = _dropCalls(address(usdc), to, amounts);
+        bytes32 h = policy.dropHash(address(usdc), to, amounts);
+        uint256 e0 = _epoch();
+
+        ERC7821.Call memory c;
+        c.data = abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash);
+        _runRoot(d, _one(c));
+
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        _runRoot(d, g);
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+        _agentReverts(_one(_pre(k.keyHash, dropBatch)), _sel(TransferPolicy.NotHooked.selector));
+
+        _regrant(_tree(), CAP, 0, address(0), new bytes32[](0));
+        assertEq(_epoch(), e0 + 1);
+        assertEq(policy.drops(d.eoa, k.keyHash, _epoch(), h), 0);
+        _agentReverts(dropBatch, _sel(TransferPolicy.DropNotApproved.selector));
+    }
+
+    /// @dev A listed recipient calling the airdropper again from its `receive` takes nothing:
+    /// the whole drop reverts.
+    function testDropRecipientCannotTakeInFlight() public {
+        Thief thief = new Thief();
+        address[] memory to = new address[](2);
+        uint256[] memory amounts = new uint256[](2);
+        to[0] = address(thief);
+        to[1] = BOB;
+        amounts[0] = 0.001 ether;
+        amounts[1] = 0.001 ether;
+        _approveDrop(NATIVE, to, amounts);
+        thief.arm(drop, 0.001 ether);
+        _runAgentFails(_dropCalls(NATIVE, to, amounts));
+        assertEq(address(thief).balance, 0);
+        assertEq(d.eoa.balance, 10 ether);
+    }
+
+    function _runAgentFails(ERC7821.Call[] memory c) internal {
+        bytes memory data = _signed(k, c, d.d.getNonce(0));
+        (bool ok,) = d.eoa
+            .call(
+                abi.encodeWithSelector(
+                    ERC7821.execute.selector, _ERC7821_BATCH_EXECUTION_MODE, data
+                )
+            );
+        assertFalse(ok);
+    }
+
+    function _withUsdt() internal returns (UsdtLike usdt) {
+        usdt = new UsdtLike();
+        usdt.mint(d.eoa, 1_000e6);
+        tree.push(L(address(usdt), 1e18));
+        _regrant(_tree(), CAP, 0, address(0), new bytes32[](0));
+    }
+
+    /// @dev A token with Tether's shape sends and drops, and every approve is reset.
+    function testUsdtLikeSendsAndDrops() public {
+        UsdtLike usdt = _withUsdt();
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        _approveDrop(address(usdt), to, amounts);
+        _send(_s(address(usdt), ALICE, 10e6));
+        _send(_s(address(usdt), ALICE, 10e6));
+        _runAgent(_dropCalls(address(usdt), to, amounts));
+        _approveDrop(address(usdt), to, amounts);
+        _runAgent(_dropCalls(address(usdt), to, amounts));
+        assertEq(usdt.balanceOf(ALICE), 20e6);
+        assertEq(usdt.balanceOf(to[2]), 2e6);
+        assertEq(usdt.allowance(d.eoa, address(drop)), 0);
+        assertEq(_spent(), 26e6);
+    }
+
+    /// @dev Listing limit: a standing allowance to the airdropper, given outside the grant,
+    /// blocks a Tether-shaped drop until the user clears it with a root call.
+    function testUsdtLikeStandingAllowanceBlocksDropUntilCleared() public {
+        UsdtLike usdt = _withUsdt();
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        _approveDrop(address(usdt), to, amounts);
+        vm.prank(d.eoa);
+        usdt.approve(address(drop), type(uint256).max);
+        (bool ok,) = _tries(_dropCalls(address(usdt), to, amounts));
+        assertFalse(ok);
+
+        ERC7821.Call memory c;
+        c.to = address(usdt);
+        c.data = abi.encodeWithSelector(0x095ea7b3, address(drop), 0);
+        _runRoot(d, _one(c));
+        _runAgent(_dropCalls(address(usdt), to, amounts));
+        assertEq(usdt.balanceOf(to[0]), 1e6);
+    }
+
+    /// @dev One row that refuses ETH fails the whole drop, which keeps its use.
+    function testOneRefusingRowFailsTheWholeDrop() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 0.001 ether);
+        to[1] = address(new NoEth());
+        _approveDrop(NATIVE, to, amounts);
+        _runAgentFails(_dropCalls(NATIVE, to, amounts));
+        assertEq(to[0].balance, 0);
+        assertEq(policy.drops(d.eoa, k.keyHash, _epoch(), policy.dropHash(NATIVE, to, amounts)), 1);
+    }
+
+    /// @dev One contact that reverts on receipt fails the whole send batch.
+    function testOneRefusingContactFailsTheWholeBatch() public {
+        contact.arm(address(usdc), abi.encodeWithSelector(0x23b872dd, address(1), address(2), 1));
+        S[] memory s = new S[](2);
+        s[0] = S(NATIVE, ALICE, 0.001 ether);
+        s[1] = S(NATIVE, address(contact), 0.001 ether);
+        _runAgentFails(_batch(s));
+        assertEq(ALICE.balance, 0);
+        assertEq(_spent(), 0);
     }
 }
