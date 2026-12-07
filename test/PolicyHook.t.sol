@@ -245,6 +245,94 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         assertEq(rec.preHash(), bytes32(0));
     }
 
+    /// @dev Signs `c` with `key` and runs it on `d`, returning the outcome.
+    function _runKey(PassKey memory key, ERC7821.Call[] memory c)
+        internal
+        returns (bool ok, bytes memory ret)
+    {
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(c, abi.encodePacked(nonce, _sig(key, d.d.computeDigest(c, nonce))));
+        (ok, ret) =
+            d.eoa.call(abi.encodeCall(ERC7821.execute, (_ERC7821_BATCH_EXECUTION_MODE, data)));
+    }
+
+    function _authorizeKey(bool superAdmin, bytes4 scopeOnAccount)
+        internal
+        returns (PassKey memory k2)
+    {
+        k2 = _randomSecp256k1PassKey();
+        k2.k.isSuperAdmin = superAdmin;
+        ERC7821.Call[] memory g = _one(
+            ERC7821.Call(
+                address(0), 0, abi.encodeWithSelector(IthacaAccount.authorize.selector, k2.k)
+            )
+        );
+        if (scopeOnAccount != bytes4(0)) {
+            ERC7821.Call memory s = _scope(d.eoa, scopeOnAccount);
+            s.data = abi.encodeWithSelector(
+                GuardedExecutor.setCanExecute.selector, k2.keyHash, d.eoa, scopeOnAccount, true
+            );
+            g = _two(g[0], s);
+        }
+        _runRoot(d, g);
+    }
+
+    /// @dev Only the EOA root or a super admin sets a policy. A key scoped to `setPolicy`, or to
+    /// everything, cannot swap the agent key's policy for one that allows all, even when the new
+    /// policy's `onInstall` checks nothing.
+    function testSetPolicyNeedsRootOrSuperAdmin() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        ERC7821.Call[] memory c = _one(_install(address(open), ""));
+        c[0].to = d.eoa;
+
+        PassKey memory scoped = _authorizeKey(false, GuardedExecutor.setPolicy.selector);
+        PassKey memory wildcard = _authorizeKey(false, _ANY_FN_SEL);
+        for (uint256 i; i < 2; ++i) {
+            (bool ok, bytes memory ret) = _runKey(i == 0 ? scoped : wildcard, c);
+            assertFalse(ok);
+            assertEq(ret, _sel(GuardedExecutor.Unauthorized.selector));
+            assertEq(d.d.policyOf(k.keyHash), address(rec));
+        }
+
+        PassKey memory admin = _authorizeKey(true, bytes4(0));
+        (bool okAdmin,) = _runKey(admin, c);
+        assertTrue(okAdmin);
+        assertEq(d.d.policyOf(k.keyHash), address(open));
+    }
+
+    /// @dev A hooked key is never made a super admin in place, which would skip its policy while
+    /// it stays set. The root revokes it first, which takes the policy with it.
+    function testHookedKeyNotFlippedToSuperAdmin() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        IthacaAccount.Key memory flipped = k.k;
+        flipped.isSuperAdmin = true;
+        ERC7821.Call memory a = ERC7821.Call(
+            address(0), 0, abi.encodeWithSelector(IthacaAccount.authorize.selector, flipped)
+        );
+        _rootReverts(_one(a), GuardedExecutor.PolicyForbidden.selector);
+        assertFalse(d.d.getKey(k.keyHash).isSuperAdmin);
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+
+        // Re-authorized as it is (a new expiry, say), the key keeps its policy.
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(0), 0, abi.encodeWithSelector(IthacaAccount.authorize.selector, k.k)
+                )
+            )
+        );
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+
+        ERC7821.Call memory r = ERC7821.Call(
+            address(0), 0, abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash)
+        );
+        _runRoot(d, _two(r, a));
+        assertTrue(d.d.getKey(k.keyHash).isSuperAdmin);
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+    }
+
     function testSetPolicyOnlyBySelf() public {
         vm.expectRevert(GuardedExecutor.Unauthorized.selector);
         d.d.setPolicy(k.keyHash, address(open), "");

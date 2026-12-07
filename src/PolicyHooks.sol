@@ -10,9 +10,21 @@ import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
 /// @dev Transient lock held from before `preCheck` to after `postCheck`, and around install.
 uint256 constant _POLICY_LOCK_SLOT = uint256(keccak256("ithaca.policy.lock"));
 
-/// @dev The account's view of a key's signature checkers, read back while running delegated.
+/// @dev The account's views this helper reads back from itself while running delegated.
 interface IAccountCheckers {
+    /// @dev ABI-equal to `IthacaAccount.Key`; `keyType` is an enum there.
+    struct Key {
+        uint40 expiry;
+        uint8 keyType;
+        bool isSuperAdmin;
+        bytes publicKey;
+    }
+
     function approvedSignatureCheckers(bytes32 keyHash) external view returns (address[] memory);
+
+    function getContextKeyHash() external view returns (bytes32);
+
+    function getKey(bytes32 keyHash) external view returns (Key memory);
 }
 
 /// @title PolicyHooks
@@ -22,6 +34,7 @@ interface IAccountCheckers {
 /// called directly it acts on its own empty state.
 contract PolicyHooks {
     /// @dev Same selectors as the account's errors.
+    error Unauthorized();
     error PolicyForbidden();
     error ZeroApproval();
 
@@ -50,12 +63,15 @@ contract PolicyHooks {
     /// its own `setPolicy` calldata with the old policy appended as the last word. The old
     /// policy's `onUninstall` is called with capped gas and may fail, so a broken policy can
     /// always be replaced. Refused for a key with an approved signature checker: the checker
-    /// validates the key's signatures in `isValidSignature`, which no policy sees. Read from the
-    /// account itself, so called directly, not delegated, this reverts.
+    /// validates the key's signatures in `isValidSignature`, which no policy sees. Only the EOA
+    /// root or a super admin may set a policy, whatever the new policy's `onInstall` checks: a
+    /// key scoped to `setPolicy` must not swap another key's policy for one that allows all.
+    /// Read from the account itself, so called directly, not delegated, this reverts.
     function install(bytes32 keyHash, address policy, bytes calldata initData) external payable {
-        if (IAccountCheckers(address(this)).approvedSignatureCheckers(keyHash).length != 0) {
-            revert PolicyForbidden();
-        }
+        IAccountCheckers a = IAccountCheckers(address(this));
+        bytes32 ctx = a.getContextKeyHash();
+        if (ctx != bytes32(0) && !a.getKey(ctx).isSuperAdmin) revert Unauthorized();
+        if (a.approvedSignatureCheckers(keyHash).length != 0) revert PolicyForbidden();
         address old =
             address(uint160(uint256(LibBytes.loadCalldata(msg.data, msg.data.length - 0x20))));
         _setPolicyLock(true);

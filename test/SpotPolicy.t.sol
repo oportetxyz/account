@@ -1760,7 +1760,8 @@ contract SpotPolicyTest is BaseTest {
         _keyReverts(k2, _one(c), _sel(SpotPolicy.NotAdmin.selector));
     }
 
-    /// @dev The same key given a call scope on `setPolicy` cannot install either.
+    /// @dev The same key given a call scope on `setPolicy` cannot install either: the account
+    /// refuses it before the policy's own admin check runs.
     function testNonAdminSetPolicyRefused() public {
         PassKey memory k2 = _authorizeWildcardKey();
         ERC7821.Call[] memory scope = new ERC7821.Call[](1);
@@ -1777,7 +1778,18 @@ contract SpotPolicyTest is BaseTest {
             _install(address(policy), _init(SpotPolicy.Period.Day, 1e30, false, address(pepe)))
         );
         c[0].to = d.eoa;
-        _keyReverts(k2, c, _sel(SpotPolicy.NotAdmin.selector));
+        _keyReverts(k2, c, _sel(GuardedExecutor.Unauthorized.selector));
+    }
+
+    /// @dev Audit round 2 (A4 lane, `testA4_WildcardKeyReplacesAgentPolicy`): a non-admin key
+    /// with a wildcard scope tried to swap the agent key's SpotPolicy for a policy that allows
+    /// everything, leaving the admin check to the new policy. The account now refuses it.
+    function testWildcardKeyCannotReplaceAgentPolicy() public {
+        PassKey memory k2 = _authorizeWildcardKey();
+        ERC7821.Call[] memory c = _one(_install(address(new AllowAllPolicy()), ""));
+        c[0].to = d.eoa;
+        _keyReverts(k2, c, _sel(GuardedExecutor.Unauthorized.selector));
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(policy));
     }
 
     /// @dev A re-grant as an allowlist of WETH. Before: the old blacklist row for PEPE

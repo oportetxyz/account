@@ -306,6 +306,8 @@ contract IthacaAccount is IIthacaAccount, EIP712, GuardedExecutor {
     /// @dev Authorizes the key.
     function authorize(Key memory key) public virtual onlyThis returns (bytes32 keyHash) {
         keyHash = _addKey(key);
+        // A super admin skips its policy, so a hooked key is revoked, with its policy, first.
+        if (key.isSuperAdmin && policyOf(keyHash) != address(0)) revert PolicyForbidden();
         emit Authorized(keyHash, key);
     }
 
