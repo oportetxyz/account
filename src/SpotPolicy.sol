@@ -37,10 +37,9 @@ contract SpotPolicy is IPolicyHook {
         /// @dev True: only listed tokens. False: any token except listed ones (a blacklist).
         bool listIsAllow;
         bool installed;
+        /// @dev Signed into every attestation and only ever grows, so a quote dies with the
+        /// install it was signed for.
         uint32 epoch;
-        /// @dev Signed into every attestation and moved by each swap, so a quote is used once.
-        /// It survives re-installs, so an old quote never matches again.
-        uint32 sequence;
         uint40 periodStart;
         uint64 spent;
     }
@@ -72,6 +71,7 @@ contract SpotPolicy is IPolicyHook {
         address tokenOut;
         uint256 minOut;
         uint256 expiry;
+        uint256 quoteId;
         bytes signature;
         /// @dev `abi.encode(uint128 units, uint64 cost, bytes32[] proof)` for the token in, on
         /// the first sell of a handed-over token; empty otherwise.
@@ -85,6 +85,8 @@ contract SpotPolicy is IPolicyHook {
     error NotOneSideUsdc();
     error BadAttestation();
     error AttestationExpired();
+    /// @dev The quote's id was used already under this install.
+    error QuoteUsed();
     /// @dev The attestation's expiry is more than `MAX_QUOTE_LIFE` past the block.
     error QuoteTooLong();
     error SpentTooMuch();
@@ -137,6 +139,14 @@ contract SpotPolicy is IPolicyHook {
     /// @dev The grant's commitment to the holdings handed to the agent; zero hands over none.
     mapping(address account => mapping(bytes32 keyHash => mapping(uint256 epoch => bytes32))) public
         roots;
+    /// @dev Quote ids used per install, 256 to a word, so ids a server hands out in order share
+    /// slots.
+    mapping(
+        address account
+            => mapping(
+            bytes32 keyHash => mapping(uint256 epoch => mapping(uint256 word => uint256))
+        )
+    ) public usedQuotes;
     /// @dev The one address a fee may go to (our relay's fee receiver); zero refuses every fee.
     mapping(address account => mapping(bytes32 keyHash => address)) public feeReceiver;
 
@@ -173,7 +183,7 @@ contract SpotPolicy is IPolicyHook {
         feeReceiver[msg.sender][keyHash] = receiver;
         State storage st = states[msg.sender][keyHash];
         uint32 e = st.epoch + 1;
-        states[msg.sender][keyHash] = State(limit, period, listIsAllow, true, e, st.sequence, 0, 0);
+        states[msg.sender][keyHash] = State(limit, period, listIsAllow, true, e, 0, 0);
         mapping(address => Row) storage r = rows[msg.sender][keyHash][e];
         for (uint256 i; i < tokens.length; ++i) {
             r[tokens[i]].listed = true;
@@ -214,20 +224,26 @@ contract SpotPolicy is IPolicyHook {
         return states[account][keyHash].spent;
     }
 
-    /// @dev Returns the number the next attestation must sign.
-    function sequence(address account, bytes32 keyHash) external view returns (uint256) {
-        return states[account][keyHash].sequence;
+    /// @dev Whether `quoteId` was used under the key's current install.
+    function quoteUsed(address account, bytes32 keyHash, uint256 quoteId)
+        external
+        view
+        returns (bool)
+    {
+        uint256 bits = usedQuotes[account][keyHash][states[account][keyHash].epoch][quoteId >> 8];
+        return bits >> (quoteId & 0xff) & 1 == 1;
     }
 
     /// @dev The first call of every batch. It does nothing when run; `preCheck` reads its
-    /// arguments as the batch's declaration (token out, minimum out, expiry, attestation). The
-    /// token in and the amount are the approve call's own target and amount.
-    function declare(address, uint256, uint256, bytes calldata) external pure {}
+    /// arguments as the batch's declaration (token out, minimum out, expiry, quote id,
+    /// attestation). The token in and the amount are the approve call's own target and amount.
+    function declare(address, uint256, uint256, uint256, bytes calldata) external pure {}
 
     /// @dev Returns the digest the attester signs, as an Ethereum signed message, for one swap.
     /// `route` is `keccak256` of the router call's data (the batch's third call), so the
     /// attestation holds only for the exact route the attester quoted: tokens owed to the
-    /// account and paid in by another route cannot pass as the swap's output.
+    /// account and paid in by another route cannot pass as the swap's output. `epoch` is the
+    /// key's install (`states(account, keyHash).epoch`); `quoteId` is any id not used under it.
     function attestationDigest(
         address account,
         bytes32 keyHash,
@@ -236,7 +252,8 @@ contract SpotPolicy is IPolicyHook {
         address tokenOut,
         uint256 minOut,
         uint256 expiry,
-        uint256 seq,
+        uint256 epoch,
+        uint256 quoteId,
         bytes32 route
     ) public view returns (bytes32) {
         return keccak256(
@@ -250,7 +267,8 @@ contract SpotPolicy is IPolicyHook {
                 tokenOut,
                 minOut,
                 expiry,
-                seq,
+                epoch,
+                quoteId,
                 route
             )
         );
@@ -274,9 +292,9 @@ contract SpotPolicy is IPolicyHook {
         (s.tokenIn, s.amountIn) = _approved(calls[1]);
         _checkExec(calls[2], s);
         _checkTokens(keyHash, st, s);
-        _checkAttestation(keyHash, st.sequence, s, keccak256(calls[2].data));
+        _checkAttestation(keyHash, st.epoch, s, keccak256(calls[2].data));
+        _useQuote(keyHash, st.epoch, s.quoteId);
         if (s.claim.length != 0) _claim(keyHash, st.epoch, s);
-        states[msg.sender][keyHash].sequence = st.sequence + 1;
         _tstore(_hookSlot(keyHash), 1);
 
         return abi.encode(
@@ -377,8 +395,8 @@ contract SpotPolicy is IPolicyHook {
         if (c.to != address(this) || c.value != 0 || bytes4(c.data) != this.declare.selector) {
             revert BadShape();
         }
-        (s.tokenOut, s.minOut, s.expiry, s.signature) =
-            abi.decode(c.data[4:], (address, uint256, uint256, bytes));
+        (s.tokenOut, s.minOut, s.expiry, s.quoteId, s.signature) =
+            abi.decode(c.data[4:], (address, uint256, uint256, uint256, bytes));
         // A claim rides after the 65-byte attestation, so a swap without one pays no bytes.
         if (s.signature.length > 65) {
             s.claim = LibBytes.slice(s.signature, 65);
@@ -507,14 +525,31 @@ contract SpotPolicy is IPolicyHook {
         if (!IthacaAccount(payable(msg.sender)).getKey(k).isSuperAdmin) revert NotAdmin();
     }
 
-    function _checkAttestation(bytes32 keyHash, uint256 seq, Swap memory s, bytes32 route)
+    function _useQuote(bytes32 keyHash, uint256 epoch, uint256 quoteId) internal {
+        mapping(uint256 => uint256) storage used = usedQuotes[msg.sender][keyHash][epoch];
+        uint256 bit = 1 << (quoteId & 0xff);
+        uint256 bits = used[quoteId >> 8];
+        if (bits & bit != 0) revert QuoteUsed();
+        used[quoteId >> 8] = bits | bit;
+    }
+
+    function _checkAttestation(bytes32 keyHash, uint256 epoch, Swap memory s, bytes32 route)
         internal
         view
     {
         if (block.timestamp > s.expiry) revert AttestationExpired();
         if (s.expiry > block.timestamp + MAX_QUOTE_LIFE) revert QuoteTooLong();
         bytes32 digest = attestationDigest(
-            msg.sender, keyHash, s.tokenIn, s.amountIn, s.tokenOut, s.minOut, s.expiry, seq, route
+            msg.sender,
+            keyHash,
+            s.tokenIn,
+            s.amountIn,
+            s.tokenOut,
+            s.minOut,
+            s.expiry,
+            epoch,
+            s.quoteId,
+            route
         );
         address signer = ECDSA.tryRecover(ECDSA.toEthSignedMessageHash(digest), s.signature);
         if (signer == address(0) || signer != ATTESTER) revert BadAttestation();

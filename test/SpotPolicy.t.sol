@@ -254,6 +254,7 @@ contract SpotPolicyTest is BaseTest {
         uint256 declaredMin;
         uint256 attestedMin;
         uint256 expiry;
+        uint256 quoteId;
         uint256 signerKey;
         address payTo;
         uint256 payOut;
@@ -341,9 +342,8 @@ contract SpotPolicyTest is BaseTest {
         a.tokenOut = tokenOut;
         a.declaredMin = out * 99 / 100;
         a.attestedMin = a.declaredMin;
-        // A fresh expiry per quote, so two equal swaps carry two attestations, inside the
-        // ten-minute ceiling.
-        a.expiry = block.timestamp + 60 + ++attestations % 512;
+        a.expiry = block.timestamp + 5 minutes;
+        a.quoteId = ++attestations;
         a.signerKey = attesterKey;
         a.payTo = d.eoa;
         a.payOut = out;
@@ -382,7 +382,8 @@ contract SpotPolicyTest is BaseTest {
             a.tokenOut,
             a.attestedMin,
             a.expiry,
-            policy.sequence(d.eoa, k.keyHash),
+            _epoch(),
+            a.quoteId,
             keccak256(attestedRoute)
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(a.signerKey, ECDSA.toEthSignedMessageHash(digest));
@@ -390,7 +391,13 @@ contract SpotPolicyTest is BaseTest {
         c[0].to = address(policy);
         c[0].data = abi.encodeCall(
             SpotPolicy.declare,
-            (a.tokenOut, a.declaredMin, a.expiry, abi.encodePacked(r, s, v, _autoClaim(a)))
+            (
+                a.tokenOut,
+                a.declaredMin,
+                a.expiry,
+                a.quoteId,
+                abi.encodePacked(r, s, v, _autoClaim(a))
+            )
         );
         c[1].to = a.tokenIn;
         c[1].data = abi.encodeWithSelector(0x095ea7b3, address(router), a.amountIn);
@@ -483,7 +490,7 @@ contract SpotPolicyTest is BaseTest {
     function testAttestationReplayReverts() public {
         ERC7821.Call[] memory c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
         _runAgent(c);
-        _agentReverts(c, _sel(SpotPolicy.BadAttestation.selector));
+        _agentReverts(c, _sel(SpotPolicy.QuoteUsed.selector));
     }
 
     // ─── Tokens ─────────────────────────────────────────────────────────
@@ -721,7 +728,7 @@ contract SpotPolicyTest is BaseTest {
     }
 
     function _epoch() internal view returns (uint256 e) {
-        (,,,, uint32 epoch,,,) = policy.states(d.eoa, k.keyHash);
+        (,,,, uint32 epoch,,) = policy.states(d.eoa, k.keyHash);
         e = epoch;
     }
 
@@ -1960,20 +1967,47 @@ contract SpotPolicyTest is BaseTest {
         a.payTo = ATTACKER;
         _swapReverts(a, _sel(SpotPolicy.BelowMinOut.selector));
         assertEq(_spent(), 0);
-        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
-        // The same quote still works, since the sequence did not move.
+        assertFalse(policy.quoteUsed(d.eoa, k.keyHash, a.quoteId));
+        // The same quote still works, since its id was not used.
         a.payTo = d.eoa;
         _swap(a);
     }
 
-    /// @dev The cost of the sequence number: a quote dies if another swap by the key lands first.
-    function testQuoteDiesWhenAnotherSwapLandsFirst() public {
+    /// @dev Quotes are independent: two signed before either lands both land, in any order.
+    function testQuotesAreIndependent() public {
         ERC7821.Call[] memory first =
             _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
         ERC7821.Call[] memory second =
             _swapCalls(_fair(address(usdc), 50e6, address(weth), 0.015e18));
         _runAgent(second);
-        _agentReverts(first, _sel(SpotPolicy.BadAttestation.selector));
+        _runAgent(first);
+        assertEq(_spent(), 150e6);
+    }
+
+    /// @dev Each quote is usable once, even signed again with a fresh expiry.
+    function testQuoteUsableOnce() public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        _swap(a);
+        assertTrue(policy.quoteUsed(d.eoa, k.keyHash, a.quoteId));
+        _swapReverts(a, _sel(SpotPolicy.QuoteUsed.selector));
+        a.expiry += 1;
+        _swapReverts(a, _sel(SpotPolicy.QuoteUsed.selector));
+        assertEq(_spent(), 100e6);
+    }
+
+    /// @dev A quote signed for one install does not verify after a re-install, used or not,
+    /// since the digest carries the install epoch and epochs only grow.
+    function testQuoteDiesWithItsInstall() public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        ERC7821.Call[] memory unused = _swapCalls(a);
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+            )
+        );
+        _agentReverts(unused, _sel(SpotPolicy.BadAttestation.selector));
+        assertFalse(policy.quoteUsed(d.eoa, k.keyHash, a.quoteId));
     }
 
     function _authorizeWildcardKey() internal returns (PassKey memory k2) {
@@ -2553,7 +2587,7 @@ contract SpotPolicyTest is BaseTest {
     }
 
     /// @dev Another key, and the EOA itself, calling `preCheck` with a valid swap are refused,
-    /// so neither burns the agent's sequence nor claims a handed-over leaf.
+    /// so neither uses the agent's quote nor claims a handed-over leaf.
     function testDirectPreCheckOutsideTheKeysBatchRefused() public {
         ERC7821.Call[] memory swap = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
         ERC7821.Call[] memory c = new ERC7821.Call[](1);
@@ -2567,7 +2601,7 @@ contract SpotPolicyTest is BaseTest {
         vm.expectRevert(SpotPolicy.NotHooked.selector);
         d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
 
-        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+        assertFalse(policy.quoteUsed(d.eoa, k.keyHash, attestations));
         _runAgent(swap);
     }
 
@@ -2583,7 +2617,7 @@ contract SpotPolicyTest is BaseTest {
         );
         _runRoot(d, g);
         assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
-        (,,, bool installed,,,,) = policy.states(d.eoa, k.keyHash);
+        (,,, bool installed,,,) = policy.states(d.eoa, k.keyHash);
         assertTrue(installed);
 
         ERC7821.Call[] memory swap = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
@@ -2591,7 +2625,7 @@ contract SpotPolicyTest is BaseTest {
         c[0].to = address(policy);
         c[0].data = abi.encodeCall(SpotPolicy.preCheck, (k.keyHash, address(0), 0, swap));
         _agentReverts(c, _sel(SpotPolicy.NotHooked.selector));
-        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+        assertFalse(policy.quoteUsed(d.eoa, k.keyHash, attestations));
     }
 
     // ─── Balance reads ──────────────────────────────────────────────────
@@ -2686,7 +2720,7 @@ contract SpotPolicyTest is BaseTest {
         bytes32 route = keccak256("route");
         assertEq(
             policy.attestationDigest(
-                d.eoa, k.keyHash, address(usdc), 1, address(weth), 2, 3, 4, route
+                d.eoa, k.keyHash, address(usdc), 1, address(weth), 2, 3, 4, 5, route
             ),
             keccak256(
                 abi.encode(
@@ -2700,6 +2734,7 @@ contract SpotPolicyTest is BaseTest {
                     uint256(2),
                     uint256(3),
                     uint256(4),
+                    uint256(5),
                     route
                 )
             )
@@ -2767,8 +2802,8 @@ contract SpotPolicyTest is BaseTest {
         (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(x));
         assertEq(units, 0);
         assertEq(_spent(), 0);
-        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
-        (uint64 limit,,,,,,,) = policy.states(d.eoa, k.keyHash);
+        assertFalse(policy.quoteUsed(d.eoa, k.keyHash, attestations));
+        (uint64 limit,,,,,,) = policy.states(d.eoa, k.keyHash);
         assertEq(limit, 250e6);
     }
 
@@ -2821,7 +2856,7 @@ contract SpotPolicyTest is BaseTest {
         bytes memory sig = _sig(k2, d.d.computeDigest(one, nonce));
         d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(one, abi.encodePacked(nonce, sig)));
         assertEq(_spent(), 100e6);
-        assertEq(policy.sequence(d.eoa, k.keyHash), 1);
+        assertTrue(policy.quoteUsed(d.eoa, k.keyHash, attestations));
         (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(weth));
         assertEq(units, 0.03e18);
         (units,) = policy.bookOf(d.eoa, k.keyHash, address(x));
