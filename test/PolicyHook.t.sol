@@ -14,6 +14,7 @@ import {
     RecordingTarget
 } from "./utils/mocks/MockPolicyHooks.sol";
 import {PolicyHooks} from "../src/PolicyHooks.sol";
+import {EIP712} from "solady/utils/EIP712.sol";
 import {MockCallChecker} from "./utils/mocks/MockCallChecker.sol";
 import {SafeSingletonDeployer} from "../deploy/SafeSingletonDeployer.sol";
 
@@ -879,6 +880,39 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         _agentReverts(
             _one(_transferCall(address(usdc), FEE_TO, 1e6)), _sel(RecordingPolicy.Refused.selector)
         );
+    }
+
+    /// @dev The version moved from 0.5.10 to 0.5.11, so the EIP-712 domain did: a batch signed
+    /// on the deployed implementation and not yet run is refused once the account upgrades, and
+    /// the same batch signed again on the new domain runs.
+    function testBatchSignedForOldDomainRefusedAfterUpgrade() public {
+        d = _oldAccount();
+        usdc.mint(d.eoa, 1_000e6);
+        (, string memory version) = _domainVersion(d.eoa);
+        assertEq(version, "0.5.10");
+
+        ERC7821.Call[] memory c = _one(_transferCall(address(usdc), FEE_TO, 1e6));
+        uint256 nonce = d.d.getNonce(0) + 1;
+        bytes memory old =
+            abi.encode(c, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(c, nonce))));
+        _runRoot(d, _one(_upgradeCall()));
+        (, version) = _domainVersion(d.eoa);
+        assertEq(version, "0.5.11");
+
+        vm.expectRevert(bytes4(keccak256("Unauthorized()")));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, old);
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+
+        _runRoot(d, c);
+        assertEq(usdc.balanceOf(FEE_TO), 1e6);
+    }
+
+    function _domainVersion(address a)
+        internal
+        view
+        returns (string memory name, string memory version)
+    {
+        (, name, version,,,,) = EIP712(a).eip712Domain();
     }
 
     /// @dev The `policy` field is appended to the per-key struct at a hashed root. Every setter
