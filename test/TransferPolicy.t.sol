@@ -1574,4 +1574,33 @@ contract TransferPolicyTest is BaseTest {
         a.data = abi.encodeCall(TransferPolicy.approveDrops, (k.keyHash, h10));
         console2.log("approveDrops, 10 hashes", _rootGas(_one(a)));
     }
+
+    // ─── Internal review ────────────────────────────────────────────────
+
+    /// @dev Review note: another key, or the EOA, calling `preCheck` directly with the agent's
+    /// approved drop would mark the list used. Both are refused, and the agent's drop still runs.
+    function testDirectPreCheckCannotUseAnApprovedDrop() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        _approveDrop(address(usdc), to, amounts);
+        ERC7821.Call[] memory dropBatch = _dropCalls(address(usdc), to, amounts);
+        ERC7821.Call memory c;
+        c.to = address(policy);
+        c.data = abi.encodeCall(TransferPolicy.preCheck, (k.keyHash, address(0), 0, dropBatch));
+
+        PassKey memory k2 = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k2.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k2.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        _runRoot(d, g);
+        _keyReverts(k2, _one(c), _sel(TransferPolicy.NotHooked.selector));
+        _rootReverts(_one(c), _sel(TransferPolicy.NotHooked.selector));
+
+        assertTrue(
+            policy.drops(d.eoa, k.keyHash, _epoch(), policy.dropHash(address(usdc), to, amounts))
+        );
+        _runAgent(dropBatch);
+        assertEq(usdc.balanceOf(to[2]), 1e6);
+    }
 }

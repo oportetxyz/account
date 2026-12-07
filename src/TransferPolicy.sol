@@ -96,6 +96,8 @@ contract TransferPolicy is IPolicyHook {
     error NotERC20(address token);
     /// @dev The airdropper still holds an allowance of the token after the account's reset.
     error AllowanceLeft(address token);
+    /// @dev `preCheck` called outside the account's hooked batch for the key.
+    error NotHooked();
 
     address public constant NATIVE = address(0);
     /// @dev Four entries keep `hookData` at 480 bytes, under the account's 512-byte cap.
@@ -243,6 +245,7 @@ contract TransferPolicy is IPolicyHook {
         external
         returns (bytes memory)
     {
+        _requireHooked(keyHash);
         State memory st = states[msg.sender][keyHash];
         if (!st.installed) revert NotConfigured();
         if (calls.length < 2) revert BadShape();
@@ -476,6 +479,17 @@ contract TransferPolicy is IPolicyHook {
     function _approve(bytes32 keyHash, uint256 epoch, bytes32[] memory hashes) internal {
         for (uint256 k; k < hashes.length; ++k) {
             drops[msg.sender][keyHash][epoch][hashes[k]] = true;
+        }
+    }
+
+    /// @dev The account must be running `keyHash`'s own batch with this policy as its hook, so a
+    /// direct call from another key, the EOA, or the same key after a revoke or a replacement
+    /// cannot use up an approved drop. The key's own batch cannot call `preCheck`: it fixes the
+    /// batch's shape.
+    function _requireHooked(bytes32 keyHash) internal view {
+        IthacaAccount a = IthacaAccount(payable(msg.sender));
+        if (a.getContextKeyHash() != keyHash || a.policyOf(keyHash) != address(this)) {
+            revert NotHooked();
         }
     }
 
