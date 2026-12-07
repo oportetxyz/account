@@ -20,6 +20,26 @@ import {
     StickyAllowanceToken
 } from "./utils/mocks/MockSpotTokens.sol";
 
+/// @dev An ERC-20 whose `balanceOf` reverts (mode 1) or returns 16 bytes (mode 2).
+contract BrokenReadToken is MockPaymentToken {
+    uint8 public mode;
+
+    function setMode(uint8 m) external {
+        mode = m;
+    }
+
+    function balanceOf(address a) public view override returns (uint256) {
+        if (mode == 1) revert();
+        if (mode == 2) {
+            // Assembly to return fewer bytes than the ABI says. Equivalent Solidity: none.
+            assembly {
+                return(0x00, 0x10)
+            }
+        }
+        return super.balanceOf(a);
+    }
+}
+
 /// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
 /// seeding, revoke and the fee path. Each attack test was first shown working against the
 /// unguarded design; here it stays as a refusal test.
@@ -2471,5 +2491,21 @@ contract SpotPolicyTest is BaseTest {
         c[0].data = abi.encodeCall(SpotPolicy.preCheck, (k.keyHash, address(0), 0, swap));
         _agentReverts(c, _sel(SpotPolicy.NotHooked.selector));
         assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+    }
+
+    // ─── Balance reads ──────────────────────────────────────────────────
+
+    /// @dev A `balanceOf` that reverts or returns short is refused on either side, never read
+    /// as zero. A zero read before a buy would book what the account already held.
+    function testBalanceReadFailureRefused() public {
+        for (uint8 mode = 1; mode <= 2; ++mode) {
+            BrokenReadToken t = new BrokenReadToken();
+            t.mint(d.eoa, 1_000e18);
+            t.setMode(mode);
+            _swapReverts(
+                _fair(address(usdc), 1e6, address(t), 1e18),
+                abi.encodeWithSelector(SpotPolicy.BalanceUnread.selector, address(t))
+            );
+        }
     }
 }

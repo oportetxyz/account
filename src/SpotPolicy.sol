@@ -98,6 +98,8 @@ contract SpotPolicy is IPolicyHook {
     error AllowanceLeft(address token);
     /// @dev A hook called outside the account's hooked batch for the key.
     error NotHooked();
+    /// @dev The token's `balanceOf` failed or returned fewer than 32 bytes.
+    error BalanceUnread(address token);
 
     /// @dev Emitted when the revoker stops this deployment.
     event Revoked();
@@ -269,8 +271,8 @@ contract SpotPolicy is IPolicyHook {
             s.amountIn,
             s.tokenOut,
             s.minOut,
-            SafeTransferLib.balanceOf(s.tokenIn, msg.sender),
-            SafeTransferLib.balanceOf(s.tokenOut, msg.sender)
+            _balanceOf(s.tokenIn),
+            _balanceOf(s.tokenOut)
         );
     }
 
@@ -290,8 +292,8 @@ contract SpotPolicy is IPolicyHook {
             uint256 outBefore
         ) = abi.decode(context, (address, uint256, address, uint256, uint256, uint256));
 
-        uint256 inAfter = SafeTransferLib.balanceOf(tokenIn, msg.sender);
-        uint256 outAfter = SafeTransferLib.balanceOf(tokenOut, msg.sender);
+        uint256 inAfter = _balanceOf(tokenIn);
+        uint256 outAfter = _balanceOf(tokenOut);
         uint256 paid = inBefore > inAfter ? inBefore - inAfter : 0;
         if (paid > amountIn) revert SpentTooMuch();
         // The destination lock: the account itself must hold the output.
@@ -430,6 +432,14 @@ contract SpotPolicy is IPolicyHook {
             (bool ok,) = _routerAllowance(other);
             if (!ok) revert NotERC20(other);
         }
+    }
+
+    /// @dev `token.balanceOf(account)`, refused when the call fails or returns short, so a broken
+    /// or starved read never counts as zero.
+    function _balanceOf(address token) internal view returns (uint256 amount) {
+        bool ok;
+        (ok, amount) = SafeTransferLib.checkBalanceOf(token, msg.sender);
+        if (!ok) revert BalanceUnread(token);
     }
 
     /// @dev `token.allowance(account, ROUTER)`; `ok` only if the call returns exactly 32 bytes.
