@@ -8,8 +8,10 @@ import {
     RecordingPolicy,
     ReenterPolicy,
     GriefPolicy,
-    RouteTarget
+    RouteTarget,
+    UninstallReenterPolicy
 } from "./utils/mocks/MockPolicyHooks.sol";
+import {PolicyHooks} from "../src/PolicyHooks.sol";
 import {MockCallChecker} from "./utils/mocks/MockCallChecker.sol";
 import {SafeSingletonDeployer} from "../deploy/SafeSingletonDeployer.sol";
 
@@ -326,6 +328,82 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         bytes memory outerData = _signedByAgent(outer, nonce);
         vm.expectRevert(GuardedExecutor.PolicyForbidden.selector);
         d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, outerData);
+    }
+
+    /// @dev Called directly, the helper acts as itself: its policy calls carry its own address,
+    /// its lock and approvals are its own, and `PolicySet` comes from its address, which a
+    /// watcher filtering on the account never reads. No account state moves.
+    function testDirectHelperCallsTouchNoAccount() public {
+        address h = _policyHooks();
+        _runRoot(d, _one(_install(address(rec), "")));
+        vm.prank(d.eoa);
+        usdc.approve(address(0xBEEF), 7);
+        ERC7821.Call[] memory c = _one(
+            ERC7821.Call(
+                address(usdc), 0, abi.encodeWithSelector(ERC20.approve.selector, address(0xBEEF), 7)
+            )
+        );
+
+        // `install` with the account's current policy appended as `old`.
+        vm.recordLogs();
+        (bool ok,) = h.call(
+            abi.encodePacked(
+                abi.encodeCall(PolicyHooks.install, (k.keyHash, address(open), "")),
+                uint256(uint160(address(rec)))
+            )
+        );
+        assertTrue(ok);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].emitter, h);
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+        // The helper did call the policy's uninstall, as itself: policies key state by caller.
+        assertEq(rec.uninstalls(), 1);
+
+        // The helper's own lock is held from here to `afterBatch`; the account's is not.
+        PolicyHooks(h).beforeBatch(k.keyHash, address(rec), c);
+        _runAgent(_one(_target("after a direct beforeBatch")));
+        assertEq(rec.postHash(), keccak256(abi.encode(k.keyHash, uint256(1))));
+
+        // The revoke runs as the helper, so the account's allowance stands.
+        PolicyHooks(h).afterBatch(k.keyHash, address(rec), c);
+        assertEq(usdc.allowance(d.eoa, address(0xBEEF)), 7);
+
+        PolicyHooks(h).beforePay(k.keyHash, address(rec), address(usdc), 1, FEE_TO);
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+    }
+
+    /// @dev Replacing A with B: B is written before A's uninstall runs, and A's attempts to
+    /// reenter, by a valid root-signed batch or by `setPolicy` directly, are both refused.
+    function testUninstallReentryRefusedAndNewPolicyStands() public {
+        UninstallReenterPolicy a = new UninstallReenterPolicy();
+        _runRoot(d, _one(_install(address(a), "")));
+
+        uint256 nonce = d.d.getNonce(0);
+        ERC7821.Call[] memory inner = _one(_install(address(open), ""));
+        bytes memory innerData = abi.encode(
+            inner, abi.encodePacked(nonce + 1, _sig(d, d.d.computeDigest(inner, nonce + 1)))
+        );
+        a.arm(d.eoa, innerData, k.keyHash, address(open));
+
+        vm.expectEmit(true, true, true, true, d.eoa);
+        emit PolicySet(k.keyHash, address(rec));
+        _runRoot(d, _one(_install(address(rec), "b")));
+
+        assertTrue(a.ran());
+        assertFalse(a.executeOk());
+        assertEq(a.executeError(), GuardedExecutor.PolicyForbidden.selector);
+        assertFalse(a.setPolicyOk());
+        assertEq(a.setPolicyError(), GuardedExecutor.Unauthorized.selector);
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+        assertEq(rec.installedKey(), k.keyHash);
+        assertEq(rec.installedData(), "b");
+        assertEq(d.d.getNonce(0), nonce + 1);
+
+        // The same signed batch goes through outside the uninstall: the lock refused it, not
+        // its signature or nonce.
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, innerData);
+        assertEq(d.d.policyOf(k.keyHash), address(open));
     }
 
     /// @dev A call inside a hooked batch submits a second batch signed by the same key.

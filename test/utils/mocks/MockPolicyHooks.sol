@@ -173,3 +173,59 @@ contract RouteTarget {
         }
     }
 }
+
+/// @dev On uninstall, tries to reenter the account with a signed batch and to call `setPolicy`
+/// on it directly, then records how each attempt ended. It never reverts, since the account
+/// ignores an uninstall's result and a revert would hide what the account did.
+contract UninstallReenterPolicy is IPolicyHook {
+    address public account;
+    bytes public executionData;
+    bytes32 public keyHash;
+    address public replacement;
+
+    /// @dev One slot: the uninstall runs under the account's 100,000 gas cap.
+    bool public ran;
+    bool public executeOk;
+    bytes4 public executeError;
+    bool public setPolicyOk;
+    bytes4 public setPolicyError;
+
+    function arm(address a, bytes calldata data, bytes32 k, address p) external {
+        account = a;
+        executionData = data;
+        keyHash = k;
+        replacement = p;
+    }
+
+    function onInstall(bytes32, bytes calldata) external {}
+
+    function onUninstall(bytes32) external {
+        bytes memory data = executionData;
+        (bool ok, bytes memory why) = account.call(
+            abi.encodeCall(
+                ERC7821.execute,
+                (0x0100000000007821000100000000000000000000000000000000000000000000, data)
+            )
+        );
+        (bool ok2, bytes memory why2) = account.call(
+            abi.encodeWithSignature("setPolicy(bytes32,address,bytes)", keyHash, replacement, "")
+        );
+        ran = true;
+        executeOk = ok;
+        executeError = bytes4(why);
+        setPolicyOk = ok2;
+        setPolicyError = bytes4(why2);
+    }
+
+    function preCheck(bytes32, address, uint256, ERC7821.Call[] calldata)
+        external
+        pure
+        returns (bytes memory)
+    {
+        return "";
+    }
+
+    function postCheck(bytes32, bytes calldata) external pure {}
+
+    function checkPay(bytes32, address, uint256, address) external pure {}
+}
