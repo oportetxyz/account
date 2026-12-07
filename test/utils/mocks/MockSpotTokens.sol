@@ -3,6 +3,7 @@ pragma solidity ^0.8.4;
 
 import {ERC20} from "solady/tokens/ERC20.sol";
 import {ERC721} from "solady/tokens/ERC721.sol";
+import {ERC4626} from "solady/tokens/ERC4626.sol";
 import {MockPaymentToken} from "./MockPaymentToken.sol";
 import {RouteTarget} from "./MockPolicyHooks.sol";
 
@@ -118,5 +119,26 @@ contract LiarToken {
 
     function balanceOf(address) external view returns (uint256) {
         return lie;
+    }
+}
+
+/// @dev A vault over one asset, for its shares as an ERC-20 the account holds.
+contract MockVault is ERC4626 {
+    address internal immutable _asset;
+
+    constructor(address asset_) {
+        _asset = asset_;
+    }
+
+    function asset() public view override returns (address) {
+        return _asset;
+    }
+
+    function name() public pure override returns (string memory) {
+        return "Vault";
+    }
+
+    function symbol() public pure override returns (string memory) {
+        return "VLT";
     }
 }

@@ -7,13 +7,14 @@ import {ECDSA} from "solady/utils/ECDSA.sol";
 import {SafeCastLib} from "solady/utils/SafeCastLib.sol";
 import {SpotPolicy} from "../src/SpotPolicy.sol";
 import {UpstreamIthacaAccount} from "./upstream/UpstreamIthacaAccount.sol";
-import {GriefPolicy, RouteTarget} from "./utils/mocks/MockPolicyHooks.sol";
+import {AllowAllPolicy, GriefPolicy, RouteTarget} from "./utils/mocks/MockPolicyHooks.sol";
 import {
     MockRouter,
     FeeToken,
     RebasingToken,
     MockNFT,
-    LiarToken
+    LiarToken,
+    MockVault
 } from "./utils/mocks/MockSpotTokens.sol";
 
 /// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
@@ -1046,6 +1047,270 @@ contract SpotPolicyTest is BaseTest {
         a.signerKey = att2Key;
         _swap(a);
         assertEq(p2.spentOf(d.eoa, k.keyHash), 100e6);
+    }
+
+    // ─── Approvals with no policy standing guard ────────────────────────
+
+    MockNFT nft;
+    MockVault vault;
+
+    /// @dev The grant's wildcard `approve` aimed at an ERC-20, a vault share and an ERC-721 (a
+    /// token id other than 0, then token id 0), one call each.
+    function _approvals() internal returns (ERC7821.Call[] memory c) {
+        nft = new MockNFT();
+        nft.mint(d.eoa, 0);
+        nft.mint(d.eoa, 7);
+        vault = new MockVault(address(usdc));
+        vm.startPrank(d.eoa);
+        usdc.approve(address(vault), 1_000e6);
+        vault.deposit(1_000e6, d.eoa);
+        vm.stopPrank();
+        c = new ERC7821.Call[](4);
+        c[0] = ERC7821.Call(address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, 100e6));
+        c[1] = ERC7821.Call(address(vault), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, 100e6));
+        c[2] = ERC7821.Call(address(nft), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, 7));
+        c[3] = ERC7821.Call(address(nft), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, 0));
+    }
+
+    /// @dev With no policy the key falls back to the spend entries: an approval with a non-zero
+    /// amount counts as spending that token, and a token without an entry is refused.
+    function _approvalsRefusedWithoutEntries(ERC7821.Call[] memory c, uint256 from) internal {
+        bytes memory noEntry = _sel(GuardedExecutor.NoSpendPermissions.selector);
+        for (uint256 i = from; i < 3; ++i) {
+            _agentReverts(_one(c[i]), noEntry);
+        }
+        assertEq(usdc.allowance(d.eoa, ATTACKER), 0);
+        assertEq(vault.allowance(d.eoa, ATTACKER), 0);
+        assertEq(nft.getApproved(7), address(0));
+    }
+
+    /// @dev Token id 0 is encoded where an ERC-20 amount sits, so the guard reads it as a zero
+    /// approval: not counted, not revoked. The approval stands after the batch.
+    function _nftIdZeroGoesThrough(ERC7821.Call memory c) internal {
+        _runAgent(_one(c));
+        assertEq(nft.getApproved(0), ATTACKER);
+        vm.prank(ATTACKER);
+        nft.transferFrom(d.eoa, ATTACKER, 0);
+        assertEq(nft.ownerOf(0), ATTACKER);
+    }
+
+    function testApprovalsWithPolicyRemoved() public {
+        ERC7821.Call[] memory c = _approvals();
+        _runRoot(d, _one(_install(address(0), "")));
+        _approvalsRefusedWithoutEntries(c, 0);
+        _nftIdZeroGoesThrough(c[3]);
+    }
+
+    function testApprovalsWithPolicyNeverSet() public {
+        ERC7821.Call[] memory c = _approvals();
+        k = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k.keyHash, _ANY_TARGET, bytes4(0x095ea7b3), true
+        );
+        _runRoot(d, g);
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
+        _approvalsRefusedWithoutEntries(c, 0);
+        _nftIdZeroGoesThrough(c[3]);
+    }
+
+    /// @dev A revoked policy still set on the key refuses every batch in `preCheck`, token id 0
+    /// included.
+    function testApprovalsWithPolicyRevoked() public {
+        ERC7821.Call[] memory c = _approvals();
+        vm.prank(REVOKER);
+        policy.revoke();
+        for (uint256 i; i < c.length; ++i) {
+            _agentReverts(_one(c[i]), _sel(SpotPolicy.PolicyRevoked.selector));
+        }
+        assertEq(nft.getApproved(0), address(0));
+    }
+
+    /// @dev With only the fee entry left, an approval of USDC is spending against it: an
+    /// approval alone burns the day's entry (and is revoked after the batch), and the standing
+    /// router grant can move up to the entry to anyone. Nothing beyond the entry gets through.
+    function testApprovalsWithFeeEntryOnly() public {
+        ERC7821.Call[] memory c = _approvals();
+        _grantPaidFallback();
+        _runRoot(d, _one(_install(address(0), "")));
+
+        bytes memory over =
+            abi.encodeWithSelector(GuardedExecutor.ExceededSpendLimit.selector, address(usdc));
+        _agentReverts(
+            _one(
+                ERC7821.Call(
+                    address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, FEE_CAP + 1)
+                )
+            ),
+            over
+        );
+
+        _runAgent(
+            _one(
+                ERC7821.Call(
+                    address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, FEE_CAP)
+                )
+            )
+        );
+        assertEq(usdc.allowance(d.eoa, ATTACKER), 0);
+        assertEq(d.d.spendInfos(k.keyHash)[0].spent, FEE_CAP);
+        _agentReverts(
+            _one(ERC7821.Call(address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, ATTACKER, 1))),
+            over
+        );
+
+        vm.warp(block.timestamp + 1 days);
+        uint256 before = usdc.balanceOf(d.eoa);
+        ERC7821.Call[] memory route = new ERC7821.Call[](2);
+        route[0] = ERC7821.Call(
+            address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, address(router), FEE_CAP)
+        );
+        route[1] = ERC7821.Call(
+            address(router),
+            0,
+            abi.encodeCall(
+                MockRouter.exec,
+                (
+                    address(0x1),
+                    address(usdc),
+                    FEE_CAP,
+                    address(0x2),
+                    abi.encode(address(weth), ATTACKER, uint256(0), address(0), uint256(0))
+                )
+            )
+        );
+        _runAgent(route);
+        assertEq(before - usdc.balanceOf(d.eoa), FEE_CAP);
+        assertEq(usdc.allowance(d.eoa, address(router)), 0);
+        route[0].data = abi.encodeWithSelector(0x095ea7b3, address(router), 1);
+        route[1].data = abi.encodeCall(
+            MockRouter.exec,
+            (
+                address(0x1),
+                address(usdc),
+                1,
+                address(0x2),
+                abi.encode(address(weth), ATTACKER, uint256(0), address(0), uint256(0))
+            )
+        );
+        _agentReverts(route, over);
+
+        _approvalsRefusedWithoutEntries(c, 1);
+        _nftIdZeroGoesThrough(c[3]);
+    }
+
+    /// @dev A hooked key's batch revokes an approval by approving amount 0 after it. On an
+    /// ERC-721 that call approves token id 0 instead, so a policy that lets an NFT approval
+    /// through leaves two approvals standing. SpotPolicy refuses the shape.
+    function testHookedNftApprovalRevokeApprovesIdZero() public {
+        ERC7821.Call[] memory c = _approvals();
+        _runRoot(d, _one(_install(address(new AllowAllPolicy()), "")));
+        _runAgent(_one(c[2]));
+        assertEq(nft.getApproved(7), ATTACKER);
+        assertEq(nft.getApproved(0), ATTACKER);
+
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+            )
+        );
+        _agentReverts(_one(c[3]), _sel(SpotPolicy.BadShape.selector));
+    }
+
+    // ─── The user's own signer ──────────────────────────────────────────
+
+    /// @dev The passkey replaces Onramp's deployment on the same key with one whose attester
+    /// and revoker are the user's. Floors signed by the user's key settle; Onramp's attester
+    /// and revoker have no power there, and revoking Onramp's deployment leaves it working.
+    function testOwnDeploymentReplacesOnSameKey() public {
+        (address mine, uint256 mineKey) = _randomSigner();
+        SpotPolicy onramp = policy;
+        SpotPolicy own = new SpotPolicy(address(usdc), address(router), mine, mine);
+        policy = own;
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(own),
+            SpotPolicy.declare.selector,
+            true
+        );
+        g[1] = _install(address(own), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)));
+        _runRoot(d, g);
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(own));
+
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.BadAttestation.selector)
+        );
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.signerKey = mineKey;
+        _swap(a);
+
+        vm.prank(REVOKER);
+        vm.expectRevert(SpotPolicy.NotRevoker.selector);
+        own.revoke();
+        vm.prank(REVOKER);
+        onramp.revoke();
+
+        a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.signerKey = mineKey;
+        _swap(a);
+        assertEq(own.spentOf(d.eoa, k.keyHash), 200e6);
+        assertFalse(own.revoked());
+    }
+
+    /// @dev A second key on the user's deployment runs beside Onramp's; revoking Onramp's
+    /// stops only the key that uses it.
+    function testOwnDeploymentOnNewKey() public {
+        (address mine, uint256 mineKey) = _randomSigner();
+        SpotPolicy onramp = policy;
+        PassKey memory onrampKey = k;
+        SpotPolicy own = new SpotPolicy(address(usdc), address(router), mine, mine);
+        policy = own;
+        k = _randomSecp256k1PassKey();
+        _runRoot(d, _grantCalls(SpotPolicy.Period.Day, 250e6, address(own)));
+
+        vm.prank(REVOKER);
+        onramp.revoke();
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.signerKey = mineKey;
+        _swap(a);
+        assertEq(own.spentOf(d.eoa, k.keyHash), 100e6);
+
+        policy = onramp;
+        k = onrampKey;
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.PolicyRevoked.selector)
+        );
+    }
+
+    /// @dev After Onramp revokes its deployment, the passkey can still move the key to the
+    /// user's own deployment in one batch, with no Onramp signature involved.
+    function testMoveToOwnDeploymentAfterRevoke() public {
+        (address mine, uint256 mineKey) = _randomSigner();
+        vm.prank(REVOKER);
+        policy.revoke();
+        SpotPolicy own = new SpotPolicy(address(usdc), address(router), mine, mine);
+        policy = own;
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(own),
+            SpotPolicy.declare.selector,
+            true
+        );
+        g[1] = _install(address(own), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)));
+        _runRoot(d, g);
+
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.signerKey = mineKey;
+        _swap(a);
+        assertEq(own.spentOf(d.eoa, k.keyHash), 100e6);
     }
 
     // ─── Fee path and nesting ───────────────────────────────────────────
