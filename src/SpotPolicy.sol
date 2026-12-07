@@ -455,9 +455,14 @@ contract SpotPolicy is IPolicyHook {
         if (ok) amount = abi.decode(r, (uint256));
     }
 
+    /// @dev ERC-165 probe for ERC-721 with 30,000 gas. A probe the caller's gas starved (it got
+    /// less than that, so at most 1/64 of it is left after) refuses instead of answering no. A
+    /// token whose probe reverts with the full 30,000, as an ERC-20 without ERC-165 does, is
+    /// not an ERC-721.
     function _isERC721(address token) internal view returns (bool) {
         (bool ok, bytes memory r) =
             token.staticcall{gas: 30_000}(abi.encodeWithSelector(0x01ffc9a7, _ERC721_INTERFACE));
+        if (!ok && gasleft() * 63 <= 30_000) revert TokenNotAllowed(token);
         return ok && r.length >= 32 && abi.decode(r, (uint256)) == 1;
     }
 

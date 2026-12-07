@@ -60,6 +60,48 @@ contract ClaimFor {
     }
 }
 
+/// @dev Pretends to be an account running the victim key's hooked batch under the policy.
+contract FakeAccount {
+    bytes32 public k;
+    address public p;
+
+    constructor(bytes32 k_, address p_) {
+        k = k_;
+        p = p_;
+    }
+
+    function getContextKeyHash() external view returns (bytes32) {
+        return k;
+    }
+
+    function policyOf(bytes32) external view returns (address) {
+        return p;
+    }
+
+    function call(bytes calldata data) external returns (bool ok, bytes memory ret) {
+        (ok, ret) = p.call(data);
+    }
+}
+
+/// @dev An ERC-721 whose ERC-165 answer costs about 20,000 gas, as a proxied one reading
+/// cold slots might.
+contract HeavyProbeNFT is MockNFT {
+    function supportsInterface(bytes4 id) public view override returns (bool) {
+        uint256 g = gasleft();
+        while (g - gasleft() < 20_000) {}
+        return super.supportsInterface(id);
+    }
+}
+
+/// @dev Exposes the ERC-721 probe.
+contract SpotPolicyProbe is SpotPolicy {
+    constructor() SpotPolicy(address(1), address(2), address(3), address(4)) {}
+
+    function isERC721(address token) external view returns (bool) {
+        return _isERC721(token);
+    }
+}
+
 /// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
 /// seeding, revoke and the fee path. Each attack test was first shown working against the
 /// unguarded design; here it stays as a refusal test.
@@ -2651,5 +2693,191 @@ contract SpotPolicyTest is BaseTest {
                 )
             )
         );
+    }
+
+    // ─── The ERC-721 probe fails closed ─────────────────────────────────
+
+    /// @dev Called with any gas, the probe never answers "not an ERC-721" for an ERC-721: a
+    /// probe starved by the caller's gas reverts instead. An ERC-20 without ERC-165, whose
+    /// probe reverts on its own, still answers "not an ERC-721" once the call has the gas it
+    /// is given, so no listed ERC-20 is lost.
+    function testERC721ProbeFailsClosedWhenStarved() public {
+        SpotPolicyProbe p = new SpotPolicyProbe();
+        MockNFT n = new HeavyProbeNFT();
+        uint256 answeredNo;
+        for (uint256 g = 1_000; g < 80_000; g += 97) {
+            (bool ok, bytes memory r) = address(p).staticcall{gas: g}(
+                abi.encodeCall(SpotPolicyProbe.isERC721, (address(n)))
+            );
+            if (ok && !abi.decode(r, (bool))) ++answeredNo;
+        }
+        assertEq(answeredNo, 0);
+        assertTrue(p.isERC721(address(n)));
+        assertTrue(p.isERC721(address(new MockNFT())));
+        assertFalse(p.isERC721(address(usdc)));
+        assertFalse(p.isERC721(address(new LiarToken())));
+        assertFalse(p.isERC721(address(0x1234)));
+    }
+
+    // ─── Audit round 2 checks (A4 lane): hooks outside the hook flow ─────────────────────────
+
+    function testOutsidersAndFakeAccountCannotTouchTheBook() public {
+        MockPaymentToken x = new MockPaymentToken();
+        x.mint(d.eoa, 500e18);
+        bytes memory ctx = abi.encode(
+            address(usdc), uint256(0), address(x), uint256(0), usdc.balanceOf(d.eoa), uint256(0)
+        );
+        // A plain outsider.
+        vm.prank(ATTACKER);
+        vm.expectRevert(SpotPolicy.NotHooked.selector);
+        policy.postCheck(k.keyHash, ctx);
+        ERC7821.Call[] memory swap = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
+        vm.prank(ATTACKER);
+        vm.expectRevert();
+        policy.preCheck(k.keyHash, address(0), 0, swap);
+
+        // A contract that answers the two account views as the victim would. The attestation is
+        // for the victim, so preCheck refuses; and its postCheck has no marker.
+        FakeAccount f = new FakeAccount(k.keyHash, address(policy));
+        (bool ok,) = f.call(abi.encodeCall(SpotPolicy.preCheck, (k.keyHash, address(0), 0, swap)));
+        assertFalse(ok);
+        (ok,) = f.call(abi.encodeCall(SpotPolicy.postCheck, (k.keyHash, ctx)));
+        assertFalse(ok);
+        // It may install for itself, which writes only its own rows.
+        (ok,) = f.call(
+            abi.encodeCall(
+                SpotPolicy.onInstall,
+                (k.keyHash, _init(SpotPolicy.Period.Day, type(uint64).max, false, address(pepe)))
+            )
+        );
+        // FakeAccount has no getKey, but context key is non-zero, so the admin check reverts.
+        assertFalse(ok);
+
+        (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(x));
+        assertEq(units, 0);
+        assertEq(_spent(), 0);
+        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+        (uint64 limit,,,,,,,) = policy.states(d.eoa, k.keyHash);
+        assertEq(limit, 250e6);
+    }
+
+    /// @dev The agent's signed batch run from inside another key's batch is one ordinary hooked
+    /// batch: counted once, marker cleared, and a forged postCheck right after it is refused.
+    function testAgentBatchNestedInOtherKeysBatch() public {
+        PassKey memory k2 = _authorizeWildcardKey();
+        uint256 nonce = d.d.getNonce(0);
+        RouteTarget inner = new RouteTarget();
+        inner.arm(
+            d.eoa,
+            abi.encodeCall(
+                ERC7821.execute,
+                (
+                    _ERC7821_BATCH_EXECUTION_MODE,
+                    _signedByAgent(
+                        _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), nonce + 1
+                    )
+                )
+            )
+        );
+        MockPaymentToken x = new MockPaymentToken();
+        x.mint(d.eoa, 500e18);
+
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0].to = address(inner);
+        c[0].data = abi.encodeCall(RouteTarget.onRoute, ());
+        c[1].to = address(policy);
+        c[1].data = abi.encodeCall(
+            SpotPolicy.postCheck,
+            (
+                k.keyHash,
+                abi.encode(
+                    address(usdc),
+                    uint256(0),
+                    address(x),
+                    uint256(0),
+                    usdc.balanceOf(d.eoa),
+                    uint256(0)
+                )
+            )
+        );
+        uint256 snap = vm.snapshotState();
+        _keyReverts(k2, c, _sel(SpotPolicy.NotHooked.selector));
+        vm.revertToState(snap);
+
+        // Without the forged call the nested batch lands, counted exactly once.
+        ERC7821.Call[] memory one = new ERC7821.Call[](1);
+        one[0] = c[0];
+        bytes memory sig = _sig(k2, d.d.computeDigest(one, nonce));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(one, abi.encodePacked(nonce, sig)));
+        assertEq(_spent(), 100e6);
+        assertEq(policy.sequence(d.eoa, k.keyHash), 1);
+        (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(weth));
+        assertEq(units, 0.03e18);
+        (units,) = policy.bookOf(d.eoa, k.keyHash, address(x));
+        assertEq(units, 0);
+    }
+
+    // ─── Fix check: starved reads never pass a refused batch ────────────
+
+    function _sweepNeverLands(ERC7821.Call[] memory calls) internal returns (uint256 landed) {
+        bytes memory data = abi.encodeCall(
+            ERC7821.execute, (_ERC7821_BATCH_EXECUTION_MODE, _signedByAgent(calls, d.d.getNonce(0)))
+        );
+        for (uint256 g = 40_000; g < 700_000; g += 1_499) {
+            uint256 snap = vm.snapshotState();
+            (bool ok,) = d.eoa.call{gas: g}(data);
+            if (ok) ++landed;
+            vm.revertToState(snap);
+        }
+    }
+
+    function testGasSweepRefusedBatchesStayRefused() public {
+        // Output sent elsewhere.
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.payTo = ATTACKER;
+        assertEq(_sweepNeverLands(_swapCalls(a)), 0);
+
+        // An ERC-721 bought, then one sold.
+        MockNFT nft = new MockNFT();
+        nft.mint(d.eoa, 0);
+        nft.mint(d.eoa, 7);
+        assertEq(_sweepNeverLands(_swapCalls(_fair(address(usdc), 1e6, address(nft), 1))), 0);
+        assertEq(_sweepNeverLands(_swapCalls(_fair(address(nft), 7, address(usdc), 100e6))), 0);
+
+        // A token out whose balanceOf reverts.
+        BrokenReadToken t = new BrokenReadToken();
+        t.mint(d.eoa, 1_000e18);
+        t.setMode(1);
+        assertEq(_sweepNeverLands(_swapCalls(_fair(address(usdc), 1e6, address(t), 1e18))), 0);
+    }
+
+    /// @dev Whenever a fair swap lands, at any gas, the count and the book are the full ones.
+    function testGasSweepFairSwapIsAllOrNothing() public {
+        bytes memory data = abi.encodeCall(
+            ERC7821.execute,
+            (
+                _ERC7821_BATCH_EXECUTION_MODE,
+                _signedByAgent(
+                    _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), d.d.getNonce(0)
+                )
+            )
+        );
+        uint256 landed;
+        for (uint256 g = 40_000; g < 700_000; g += 1_499) {
+            uint256 snap = vm.snapshotState();
+            (bool ok,) = d.eoa.call{gas: g}(data);
+            if (ok) {
+                ++landed;
+                assertEq(_spent(), 100e6);
+                (uint128 units, uint64 cost) = policy.bookOf(d.eoa, k.keyHash, address(weth));
+                assertEq(units, 0.03e18);
+                assertEq(cost, 100e6);
+                assertEq(usdc.allowance(d.eoa, address(router)), 0);
+            } else {
+                assertEq(_spent(), 0);
+            }
+            vm.revertToState(snap);
+        }
+        assertGt(landed, 0);
     }
 }
