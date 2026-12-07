@@ -13,7 +13,7 @@ import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 import {FixedPointMathLib as Math} from "solady/utils/FixedPointMathLib.sol";
 import {DateTimeLib} from "solady/utils/DateTimeLib.sol";
 import {ICallChecker} from "./interfaces/ICallChecker.sol";
-import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
+import {PolicyHooks, _POLICY_LOCK_SLOT} from "./PolicyHooks.sol";
 
 /// @title GuardedExecutor
 /// @notice Mixin for spend limits and calldata execution guards.
@@ -244,7 +244,13 @@ abstract contract GuardedExecutor is ERC7821 {
         }
         // A hooked key's batch is bounded by its policy; its spend entries count `pay` only.
         address policy = _getGuardedExecutorKeyStorage(keyHash).policy;
-        if (policy != address(0)) return _executeHooked(calls, keyHash, policy);
+        if (policy != address(0)) {
+            // `beforeBatch` takes the policy lock and `afterBatch` releases it, so no batch and
+            // no `pay` runs inside this one. Approvals the batch made are revoked in `afterBatch`.
+            _batchHook(0x71dd0f0b, keyHash, policy, calls); // `beforeBatch`.
+            ERC7821._execute(calls, keyHash);
+            return _batchHook(0x91412a73, keyHash, policy, calls); // `afterBatch`.
+        }
 
         SpendStorage storage spends = _getGuardedExecutorKeyStorage(keyHash).spends;
         _ExecuteTemps memory t;
@@ -364,58 +370,6 @@ abstract contract GuardedExecutor is ERC7821 {
         }
     }
 
-    /// @dev Runs a hooked key's batch between its policy's `preCheck` and `postCheck`.
-    /// Non-zero ERC20 and Permit2 approvals made in the batch are revoked after it, as for
-    /// any other key; the spend entries are not read.
-    function _executeHooked(Call[] calldata calls, bytes32 keyHash, address policy) internal {
-        // Held until after `postCheck`, so no batch and no `pay` runs inside this one.
-        _setPolicyLock(true);
-        bytes memory context = abi.decode(
-            _callHook(
-                policy,
-                _POLICY_PRECHECK_GAS,
-                abi.encodeCall(IPolicyHook.preCheck, (keyHash, msg.sender, msg.value, calls))
-            ),
-            (bytes)
-        );
-
-        _ExecuteTemps memory t;
-        for (uint256 i; i < calls.length; ++i) {
-            (address target,, bytes calldata data) = _get(calls, i);
-            if (data.length < 4) continue;
-            uint32 fnSel = uint32(bytes4(LibBytes.loadCalldata(data, 0x00)));
-            // `approve(address,uint256)`.
-            if (fnSel == 0x095ea7b3) {
-                if (LibBytes.loadCalldata(data, 0x24) == 0) revert ZeroApproval(); // `amount == 0`.
-                t.approvedERC20s.p(target);
-                t.approvalSpenders.p(LibBytes.loadCalldata(data, 0x04).lsbToAddress()); // `spender`.
-            }
-            // Permit2 `approve(address,address,uint160,uint48)`.
-            if (fnSel == 0x87517c45) {
-                if (target != _PERMIT2) continue;
-                if (LibBytes.loadCalldata(data, 0x44) == 0) continue; // `amount == 0`.
-                t.permit2ERC20s.p(LibBytes.loadCalldata(data, 0x04).lsbToAddress()); // `token`.
-                t.permit2Spenders.p(LibBytes.loadCalldata(data, 0x24).lsbToAddress()); // `spender`.
-            }
-        }
-
-        ERC7821._execute(calls, keyHash);
-
-        for (uint256 i; i < t.approvedERC20s.length(); ++i) {
-            address token = t.approvedERC20s.getAddress(i);
-            SafeTransferLib.safeApprove(token, t.approvalSpenders.getAddress(i), 0);
-        }
-        for (uint256 i; i < t.permit2ERC20s.length(); ++i) {
-            address token = t.permit2ERC20s.getAddress(i);
-            SafeTransferLib.permit2Lockdown(token, t.permit2Spenders.getAddress(i));
-        }
-
-        _callHook(
-            policy, _POLICY_POSTCHECK_GAS, abi.encodeCall(IPolicyHook.postCheck, (keyHash, context))
-        );
-        _setPolicyLock(false);
-    }
-
     /// @dev Override to add a check on `keyHash`.
     /// Note: Called internally in ERC7821, which coalesce zero-address `target`s to `address(this)`.
     function _execute(address target, uint256 value, bytes calldata data, bytes32 keyHash)
@@ -493,7 +447,7 @@ abstract contract GuardedExecutor is ERC7821 {
     /// @dev Sets the policy hook of `keyHash` and installs it with `initData`; zero removes it.
     /// The old policy's `onUninstall` is called with capped gas and may fail, so a broken policy
     /// can always be removed; its rows die with the epoch the next install bumps.
-    function setPolicy(bytes32 keyHash, address policy, bytes calldata initData)
+    function setPolicy(bytes32 keyHash, address policy, bytes calldata)
         public
         virtual
         onlyThis
@@ -502,19 +456,21 @@ abstract contract GuardedExecutor is ERC7821 {
         if (_isSuperAdmin(keyHash)) revert SuperAdminCanSpendAnything();
         GuardedExecutorKeyStorage storage $ = _getGuardedExecutorKeyStorage(keyHash);
         address old = $.policy;
-        _setPolicyLock(true);
-        if (old != address(0)) {
-            bytes memory data = abi.encodeCall(IPolicyHook.onUninstall, (keyHash));
-            // Assembly so a revert or any return data from a broken policy is ignored.
-            // Equivalent Solidity: `old.call{gas: _POLICY_UNINSTALL_GAS}(data);`, result unused.
-            assembly ("memory-safe") {
-                pop(call(_POLICY_UNINSTALL_GAS, old, 0, add(data, 0x20), mload(data), 0x00, 0x00))
-            }
-        }
         $.policy = policy;
-        if (policy != address(0)) IPolicyHook(policy).onInstall(keyHash, initData);
-        _setPolicyLock(false);
-        emit PolicySet(keyHash, policy);
+        bytes memory data;
+        // Assembly to forward this call's own calldata as `install(keyHash, policy, initData)`
+        // with `old` appended after it, instead of re-encoding `initData`. Equivalent Solidity:
+        // `abi.encodePacked(abi.encodeCall(PolicyHooks.install, (keyHash, policy, initData)), old)`.
+        assembly ("memory-safe") {
+            data := mload(0x40)
+            calldatacopy(add(data, 0x20), 0x00, calldatasize())
+            mstore(add(data, 0x04), 0x5ad941d6) // `install(bytes32,address,bytes)`.
+            mstore(add(add(data, 0x20), calldatasize()), old)
+            mstore(data, add(calldatasize(), 0x20))
+            mstore(0x40, add(add(data, 0x40), calldatasize()))
+        }
+        // Takes the policy lock around the policy calls and emits `PolicySet`.
+        _delegatePolicyHooks(data);
     }
 
     /// @dev Sets the spend limit of `token` for `keyHash` for `period`.
@@ -743,55 +699,42 @@ abstract contract GuardedExecutor is ERC7821 {
         }
     }
 
-    /// @dev Transient lock held from before `preCheck` to after `postCheck`.
-    uint256 private constant _POLICY_LOCK_SLOT = uint256(keccak256("ithaca.policy.lock"));
+    /// @dev Holds the account's calls to policies, outside this runtime code.
+    address internal immutable _POLICY_HOOKS = address(new PolicyHooks());
 
-    /// @dev Bounds a hook's return and revert data, so a policy cannot make the account copy
-    /// an unbounded amount into memory: 512 bytes of `hookData` plus its ABI offset and length.
-    uint256 private constant _POLICY_RETURN_CAP = 576;
-
-    /// @dev Gas ceilings per hook call. SpotPolicy's hooks measure about 64k and 49k with every
-    /// account cold; a hook out of gas reverts the batch, so it can only fail, never skip a check.
-    uint256 private constant _POLICY_PRECHECK_GAS = 150_000;
-    uint256 internal constant _POLICY_POSTCHECK_GAS = 100_000;
-
-    uint256 private constant _POLICY_UNINSTALL_GAS = 100_000;
-
-    /// @dev Calls a hook; bubbles its revert (cut to the cap) and refuses an oversized return.
-    function _callHook(address policy, uint256 gasCap, bytes memory data)
+    /// @dev Delegatecalls `_POLICY_HOOKS` with `selector(keyHash, policy, calls)`, bubbling a revert.
+    function _batchHook(uint256 selector, bytes32 keyHash, address policy, Call[] calldata calls)
         internal
-        returns (bytes memory ret)
     {
-        // Assembly so the account copies at most `_POLICY_RETURN_CAP` bytes of what the policy
-        // returns or reverts with. Equivalent Solidity:
-        // `(bool ok, bytes memory r) = policy.call{gas: gasCap}(data);`
-        // `if (!ok) revert(r[:min(r.length, cap)]);`
-        // `if (r.length > cap) revert PolicyForbidden();` `ret = r;`
+        bytes memory data;
+        // Assembly to forward the calls as they sit in calldata instead of re-encoding them; ABI
+        // offsets inside `calls` are relative to its start, and trailing bytes are ignored.
+        // Equivalent Solidity: `abi.encodeWithSelector(selector, keyHash, policy, calls)`.
         assembly ("memory-safe") {
-            let ok := call(gasCap, policy, 0, add(data, 0x20), mload(data), 0x00, 0x00)
-            let n := returndatasize()
-            if iszero(ok) {
-                if gt(n, _POLICY_RETURN_CAP) { n := _POLICY_RETURN_CAP }
-                returndatacopy(mload(0x40), 0x00, n)
-                revert(mload(0x40), n)
-            }
-            if gt(n, _POLICY_RETURN_CAP) {
-                mstore(0x00, 0xa157d1cf) // `PolicyForbidden()`.
-                revert(0x1c, 0x04)
-            }
-            ret := mload(0x40)
-            mstore(ret, n)
-            returndatacopy(add(ret, 0x20), 0x00, n)
-            mstore(0x40, and(add(add(ret, 0x3f), n), not(0x1f)))
+            data := mload(0x40)
+            let start := sub(calls.offset, 0x20)
+            let n := sub(calldatasize(), start)
+            mstore(add(data, 0x04), selector)
+            mstore(add(data, 0x24), keyHash)
+            mstore(add(data, 0x44), policy)
+            mstore(add(data, 0x64), 0x60)
+            calldatacopy(add(data, 0x84), start, n)
+            mstore(data, add(0x64, n))
+            mstore(0x40, add(add(data, 0xa4), n))
         }
+        _delegatePolicyHooks(data);
     }
 
-    /// @dev Sets the transient policy lock.
-    function _setPolicyLock(bool locked) internal {
-        uint256 slot = _POLICY_LOCK_SLOT;
-        // Assembly for transient storage. Equivalent Solidity: `transient bool lock = locked;`
+    /// @dev Delegatecalls `_POLICY_HOOKS` with `data`, bubbling a revert.
+    function _delegatePolicyHooks(bytes memory data) internal {
+        address hooks = _POLICY_HOOKS;
+        // Assembly to bubble the revert as is; `PolicyHooks` already caps a policy's revert data.
+        // Equivalent Solidity: `(bool ok, bytes memory r) = hooks.delegatecall(data); if (!ok) revert(r);`
         assembly ("memory-safe") {
-            tstore(slot, locked)
+            if iszero(delegatecall(gas(), hooks, add(data, 0x20), mload(data), 0x00, 0x00)) {
+                returndatacopy(mload(0x40), 0x00, returndatasize())
+                revert(mload(0x40), returndatasize())
+            }
         }
     }
 

@@ -19,7 +19,7 @@ import {FixedPointMathLib as Math} from "solady/utils/FixedPointMathLib.sol";
 import {LibEIP7702} from "solady/accounts/LibEIP7702.sol";
 import {LibERC7579} from "solady/accounts/LibERC7579.sol";
 import {GuardedExecutor} from "./GuardedExecutor.sol";
-import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
+import {PolicyHooks} from "./PolicyHooks.sol";
 import {LibNonce} from "./libraries/LibNonce.sol";
 import {TokenTransferLib} from "./libraries/TokenTransferLib.sol";
 import {LibTStack} from "./libraries/LibTStack.sol";
@@ -663,14 +663,23 @@ contract IthacaAccount is IIthacaAccount, EIP712, GuardedExecutor {
             // A hooked key's fee goes only where its policy allows; the entry still bounds it.
             address policy = _getGuardedExecutorKeyStorage(keyHash).policy;
             if (policy != address(0)) {
-                _callHook(
-                    policy,
-                    _POLICY_POSTCHECK_GAS,
-                    abi.encodeCall(
-                        IPolicyHook.checkPay,
-                        (keyHash, intent.paymentToken, paymentAmount, intent.paymentRecipient)
-                    )
-                );
+                address token = intent.paymentToken;
+                address recipient = intent.paymentRecipient;
+                bytes memory data;
+                // Assembly for a smaller account. Equivalent Solidity: `abi.encodeCall(
+                // PolicyHooks.beforePay, (keyHash, policy, token, paymentAmount, recipient))`.
+                assembly ("memory-safe") {
+                    data := mload(0x40)
+                    mstore(add(data, 0x04), 0x35e523b4) // `beforePay(bytes32,address,address,uint256,address)`.
+                    mstore(add(data, 0x24), keyHash)
+                    mstore(add(data, 0x44), policy)
+                    mstore(add(data, 0x64), token)
+                    mstore(add(data, 0x84), paymentAmount)
+                    mstore(add(data, 0xa4), recipient)
+                    mstore(data, 0xa4)
+                    mstore(0x40, add(data, 0xc4))
+                }
+                _delegatePolicyHooks(data);
             }
             SpendStorage storage spends = _getGuardedExecutorKeyStorage(keyHash).spends;
             _incrementSpent(spends.spends[intent.paymentToken], intent.paymentToken, paymentAmount);
