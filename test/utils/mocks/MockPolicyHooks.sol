@@ -229,3 +229,24 @@ contract UninstallReenterPolicy is IPolicyHook {
 
     function checkPay(bytes32, address, uint256, address) external pure {}
 }
+
+/// @dev An old-style token whose `approve` reads its arguments without a length check, so a
+/// 36-byte call approves amount 0, which on an ERC-721 is token id 0.
+contract LenientApproveToken {
+    mapping(address => mapping(address => uint256)) public allowance;
+    uint256 public approvals;
+
+    fallback() external {
+        if (msg.sig != 0x095ea7b3) revert();
+        address spender;
+        uint256 amount;
+        // Assembly to read past the end of calldata as such tokens do, where the EVM pads with
+        // zeros. Equivalent Solidity: none, the ABI decoder refuses short calldata.
+        assembly {
+            spender := calldataload(4)
+            amount := calldataload(36)
+        }
+        allowance[msg.sender][spender] = amount;
+        ++approvals;
+    }
+}

@@ -9,7 +9,8 @@ import {
     ReenterPolicy,
     GriefPolicy,
     RouteTarget,
-    UninstallReenterPolicy
+    UninstallReenterPolicy,
+    LenientApproveToken
 } from "./utils/mocks/MockPolicyHooks.sol";
 import {PolicyHooks} from "../src/PolicyHooks.sol";
 import {MockCallChecker} from "./utils/mocks/MockCallChecker.sol";
@@ -699,5 +700,53 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
             if (slots[i] == s) return true;
         }
         return false;
+    }
+
+    // ─── Short approve ──────────────────────────────────────────────────
+
+    /// @dev A key's batch with one 36-byte `approve(spender)` and nonzero bytes after it in the
+    /// execution data, where an unchecked read of `amount` lands. The signature covers the call
+    /// data only, so whoever builds the execution data picks those bytes.
+    function _shortApproveReverts(LenientApproveToken t) internal {
+        ERC7821.Call[] memory c =
+            _one(ERC7821.Call(address(t), 0, abi.encodeWithSelector(0x095ea7b3, address(0xBEEF))));
+        assertEq(c[0].data.length, 36);
+        bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+        // The call data is the only 36-byte run starting with the approve selector.
+        bytes memory needle = c[0].data;
+        uint256 at = type(uint256).max;
+        for (uint256 i; i + 36 <= data.length; ++i) {
+            if (keccak256(_slice(data, i, 36)) == keccak256(needle)) at = i;
+        }
+        assertTrue(at != type(uint256).max);
+        for (uint256 j = at + 36; j < at + 64; ++j) {
+            data[j] = 0xff;
+        }
+        vm.expectRevert(GuardedExecutor.ZeroApproval.selector);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        assertEq(t.approvals(), 0);
+    }
+
+    function _slice(bytes memory b, uint256 start, uint256 n)
+        internal
+        pure
+        returns (bytes memory r)
+    {
+        r = new bytes(n);
+        for (uint256 i; i < n; ++i) {
+            r[i] = b[start + i];
+        }
+    }
+
+    function testShortApproveRefusedForPlainKey() public {
+        LenientApproveToken t = new LenientApproveToken();
+        _runRoot(d, _one(_scope(address(t), bytes4(0x095ea7b3))));
+        _shortApproveReverts(t);
+    }
+
+    function testShortApproveRefusedForHookedKey() public {
+        LenientApproveToken t = new LenientApproveToken();
+        _runRoot(d, _two(_scope(address(t), bytes4(0x095ea7b3)), _install(address(open), "")));
+        _shortApproveReverts(t);
     }
 }

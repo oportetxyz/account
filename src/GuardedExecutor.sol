@@ -108,8 +108,9 @@ abstract contract GuardedExecutor is ERC7821 {
     /// @dev A hooked key called the account, or a batch ran while a hook was running.
     error PolicyForbidden();
 
-    /// @dev A key that is not a super admin called `approve` with a zero amount. Refused
-    /// because on an ERC-721 the zero is token id 0, an approval the guard could not see.
+    /// @dev A key that is not a super admin called `approve` with a zero amount, or with call
+    /// data too short to hold one. Refused because on an ERC-721 the zero is token id 0, an
+    /// approval the guard could not see.
     error ZeroApproval();
 
     /// @dev `setPolicy` with no policy. A policy leaves a key only with the key, through `revoke`.
@@ -300,7 +301,11 @@ abstract contract GuardedExecutor is ERC7821 {
             // We have to revoke any new approvals after the batch, else a bad app can
             // leave an approval to let them drain unlimited tokens after the batch.
             if (fnSel == 0x095ea7b3) {
-                if (LibBytes.loadCalldata(data, 0x24) == 0) revert ZeroApproval(); // `amount == 0`.
+                // A short call would have `amount` read past its end, from bytes the signer
+                // does not sign.
+                if (data.length < 0x44 || LibBytes.loadCalldata(data, 0x24) == 0) {
+                    revert ZeroApproval(); // `amount == 0`.
+                }
                 t.approvedERC20s.p(target);
                 t.approvalSpenders.p(LibBytes.loadCalldata(data, 0x04).lsbToAddress()); // `spender`.
                 t.erc20s.p(target); // `token`.

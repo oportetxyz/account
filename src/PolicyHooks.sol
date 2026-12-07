@@ -102,7 +102,10 @@ contract PolicyHooks {
             uint32 fnSel = uint32(bytes4(LibBytes.loadCalldata(cd, 0x00)));
             // `approve(address,uint256)`.
             if (fnSel == 0x095ea7b3) {
-                if (LibBytes.loadCalldata(cd, 0x24) == 0) revert ZeroApproval(); // `amount == 0`.
+                // A short call would have `amount` read past its end, from unsigned bytes.
+                if (cd.length < 0x44 || LibBytes.loadCalldata(cd, 0x24) == 0) {
+                    revert ZeroApproval(); // `amount == 0`.
+                }
                 SafeTransferLib.safeApprove(target, _address(cd, 0x04), 0); // `spender`.
             }
             // Permit2 `approve(address,address,uint160,uint48)`.
