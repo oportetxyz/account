@@ -10,7 +10,8 @@ import {
     GriefPolicy,
     RouteTarget,
     UninstallReenterPolicy,
-    LenientApproveToken
+    LenientApproveToken,
+    RecordingTarget
 } from "./utils/mocks/MockPolicyHooks.sol";
 import {PolicyHooks} from "../src/PolicyHooks.sol";
 import {MockCallChecker} from "./utils/mocks/MockCallChecker.sol";
@@ -622,6 +623,136 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         assertEq(usdc.balanceOf(address(0xb0b)), before + 1);
         _runRoot(d, _one(_install(address(open), "")));
         assertEq(d.d.policyOf(k.keyHash), address(open));
+    }
+
+    // ─── One view of the calls ──────────────────────────────────────────
+
+    /// @dev Random well-formed batches over three recording targets: plain calls with random
+    /// data and value, and non-zero approves. The policy sees exactly the calls that run, in
+    /// order (target, value, data), and every approve a target saw is reset after the batch.
+    function testFuzzPolicySeesTheCallsThatRun(uint256) public {
+        RecordingTarget ledger = new RecordingTarget(RecordingTarget(payable(address(0))));
+        RecordingTarget[3] memory t =
+            [ledger, new RecordingTarget(ledger), new RecordingTarget(ledger)];
+        _runRoot(d, _two(_scope(_ANY_TARGET, _ANY_FN_SEL), _install(address(rec), "")));
+        vm.deal(d.eoa, 1 ether);
+
+        ERC7821.Call[] memory c = new ERC7821.Call[](_bound(_randomUniform(), 1, 5));
+        for (uint256 i; i < c.length; ++i) {
+            c[i].to = address(t[_randomUniform() % 3]);
+            if (_randomChance(2)) c[i].value = _bound(_randomUniform(), 0, 1e15);
+            if (_randomChance(3)) {
+                c[i].data = abi.encodeWithSelector(
+                    0x095ea7b3,
+                    address(uint160(_bound(_randomUniform(), 1, 4))),
+                    _bound(_randomUniform(), 1, type(uint256).max)
+                );
+                continue;
+            }
+            c[i].data = _randomBytes(_bound(_randomUniform(), 0, 100));
+        }
+        _runAgent(c);
+
+        assertEq(ledger.count(), c.length);
+        ERC7821.Call[] memory ran = new ERC7821.Call[](c.length);
+        for (uint256 i; i < c.length; ++i) {
+            (ran[i].to, ran[i].value, ran[i].data) =
+                abi.decode(ledger.entries(i), (address, uint256, bytes));
+        }
+        assertEq(rec.preHash(), keccak256(abi.encode(k.keyHash, address(this), uint256(0), ran)));
+        for (uint256 i; i < 3; ++i) {
+            for (uint160 s = 1; s <= 4; ++s) {
+                assertEq(t[i].allowance(d.eoa, address(s)), 0);
+            }
+        }
+    }
+
+    function _randomBytes(uint256 n) internal returns (bytes memory b) {
+        b = new bytes(n);
+        for (uint256 i; i < n; ++i) {
+            b[i] = bytes1(uint8(_randomUniform()));
+        }
+        // Keeps clear of the approve selector, which the fuzz builds on its own.
+        if (n >= 4 && bytes4(b) == bytes4(0x095ea7b3)) b[0] = 0x00;
+    }
+
+    /// @dev The helper is called with the canonical encoding of the calls the account decoded,
+    /// and nothing else: not the raw bytes of the execution data, whatever their layout. Shown
+    /// on the canonical layout and on one with a zero word between the array's head and its
+    /// element, which decodes to the same calls.
+    function testHelperGetsTheCanonicalEncoding() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        ERC7821.Call[] memory c = _two(_target("a"), _transferCall(address(usdc), FEE_TO, 1e6));
+        address h = _policyHooks();
+
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory opData = abi.encodePacked(nonce, _sig(k, d.d.computeDigest(c, nonce)));
+        bytes memory canonical = abi.encode(c);
+        vm.expectCall(
+            h,
+            abi.encodePacked(
+                bytes4(0x71dd0f0b),
+                k.keyHash,
+                uint256(uint160(address(rec))),
+                uint256(0x60),
+                _tail(canonical)
+            )
+        );
+        vm.expectCall(
+            h,
+            abi.encodePacked(
+                bytes4(0x91412a73),
+                k.keyHash,
+                uint256(uint160(address(rec))),
+                uint256(0x60),
+                _tail(canonical)
+            )
+        );
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(c, opData));
+
+        ERC7821.Call[] memory one = _one(_transferCall(address(usdc), FEE_TO, 1e6));
+        nonce = d.d.getNonce(0);
+        opData = abi.encodePacked(nonce, _sig(k, d.d.computeDigest(one, nonce)));
+        canonical = abi.encode(one);
+        vm.expectCall(
+            h,
+            abi.encodePacked(
+                bytes4(0x71dd0f0b),
+                k.keyHash,
+                uint256(uint160(address(rec))),
+                uint256(0x60),
+                _tail(canonical)
+            )
+        );
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, _gapped(one, opData));
+        assertEq(usdc.balanceOf(FEE_TO), 2e6);
+    }
+
+    /// @dev `abi.encode(calls)` without its leading offset word.
+    function _tail(bytes memory enc) internal pure returns (bytes memory) {
+        return _slice(enc, 0x20, enc.length - 0x20);
+    }
+
+    /// @dev `abi.encode(calls, opData)` for one call, with a zero word inserted before the call's
+    /// element and the offsets after it moved by 32 bytes. It decodes to the same values.
+    function _gapped(ERC7821.Call[] memory one, bytes memory opData)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        assertEq(one.length, 1);
+        bytes memory e = abi.encode(one, opData);
+        // Head: [0x00] calls offset (0x40), [0x20] opData offset; [0x40] n; [0x60] offset of
+        // the element relative to 0x60, which is 0x20; the element starts at 0x80.
+        uint256 opOff = uint256(bytes32(_slice(e, 0x20, 0x20)));
+        return abi.encodePacked(
+            uint256(0x40),
+            opOff + 0x20,
+            uint256(1),
+            uint256(0x40),
+            uint256(0),
+            _slice(e, 0x80, e.length - 0x80)
+        );
     }
 
     // ─── The fee path ───────────────────────────────────────────────────

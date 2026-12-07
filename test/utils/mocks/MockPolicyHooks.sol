@@ -255,3 +255,33 @@ contract LenientApproveToken {
         ++approvals;
     }
 }
+
+/// @dev Logs every call it receives, in order, into a shared list, and keeps ERC-20 style
+/// allowances for `approve(spender, amount)`.
+contract RecordingTarget {
+    RecordingTarget public immutable ledger;
+    bytes[] public entries;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    constructor(RecordingTarget l) {
+        ledger = address(l) == address(0) ? this : l;
+    }
+
+    function record(address to, uint256 value, bytes calldata data) external {
+        entries.push(abi.encode(to, value, data));
+    }
+
+    function count() external view returns (uint256) {
+        return entries.length;
+    }
+
+    fallback() external payable {
+        if (msg.sig == 0x095ea7b3 && msg.data.length >= 0x44) {
+            (address spender, uint256 amount) = abi.decode(msg.data[4:], (address, uint256));
+            allowance[msg.sender][spender] = amount;
+            // The account's own reset after the batch is not one of the batch's calls.
+            if (amount == 0) return;
+        }
+        ledger.record(address(this), msg.value, msg.data);
+    }
+}

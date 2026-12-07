@@ -710,25 +710,49 @@ abstract contract GuardedExecutor is ERC7821 {
     /// @dev Holds the account's calls to policies, outside this runtime code.
     address internal immutable _POLICY_HOOKS = address(new PolicyHooks());
 
-    /// @dev Delegatecalls `_POLICY_HOOKS` with `selector(keyHash, policy, calls)`, bubbling a revert.
+    /// @dev Delegatecalls `_POLICY_HOOKS` with `selector(keyHash, policy, calls)`, bubbling a
+    /// revert. `calls` is re-encoded, canonically, from what `_get` returns for each call: the
+    /// view `ERC7821._execute` runs. So the policy and `afterBatch` see exactly the calls that
+    /// run, whatever the layout of the execution data.
     function _batchHook(uint256 selector, bytes32 keyHash, address policy, Call[] calldata calls)
         internal
     {
         bytes memory data;
-        // Assembly to forward the calls as they sit in calldata instead of re-encoding them; ABI
-        // offsets inside `calls` are relative to its start, and trailing bytes are ignored.
-        // Equivalent Solidity: `abi.encodeWithSelector(selector, keyHash, policy, calls)`.
+        uint256 n = calls.length;
+        uint256 p;
+        // Assembly to write the head and reserve the element offsets. Equivalent Solidity:
+        // `abi.encodeWithSelector(selector, keyHash, policy, calls)`, with `calls` as `_get`
+        // reads it, built with the loop below.
         assembly ("memory-safe") {
             data := mload(0x40)
-            let start := sub(calls.offset, 0x20)
-            let n := sub(calldatasize(), start)
             mstore(add(data, 0x04), selector)
             mstore(add(data, 0x24), keyHash)
             mstore(add(data, 0x44), policy)
             mstore(add(data, 0x64), 0x60)
-            calldatacopy(add(data, 0x84), start, n)
-            mstore(data, add(0x64, n))
-            mstore(0x40, add(add(data, 0xa4), n))
+            mstore(add(data, 0x84), n)
+            p := add(add(data, 0xa4), shl(5, n))
+            mstore(0x40, p)
+        }
+        for (uint256 i; i != n; ++i) {
+            (address to, uint256 value, bytes calldata cd) = _get(calls, i);
+            // Assembly to append `(to, value, cd)` and its offset. Equivalent Solidity: none.
+            assembly ("memory-safe") {
+                let h := add(data, 0xa4)
+                mstore(add(h, shl(5, i)), sub(p, h))
+                mstore(p, to)
+                mstore(add(p, 0x20), value)
+                mstore(add(p, 0x40), 0x60)
+                mstore(add(p, 0x60), cd.length)
+                let e := add(add(p, 0x80), cd.length)
+                calldatacopy(add(p, 0x80), cd.offset, cd.length)
+                mstore(e, 0) // Zero padding.
+                p := add(add(p, 0x80), and(add(cd.length, 0x1f), not(0x1f)))
+                mstore(0x40, p)
+            }
+        }
+        // Assembly to set the length. Equivalent Solidity: none.
+        assembly ("memory-safe") {
+            mstore(data, sub(p, add(data, 0x20)))
         }
         _delegatePolicyHooks(data);
     }
