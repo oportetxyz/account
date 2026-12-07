@@ -746,8 +746,8 @@ abstract contract GuardedExecutor is ERC7821 {
     /// an unbounded amount into memory: 512 bytes of `hookData` plus its ABI offset and length.
     uint256 private constant _POLICY_RETURN_CAP = 576;
 
-    /// @dev Gas ceilings per hook call. The spot policy measures 28,400 and 15,300 cold; a hook
-    /// out of gas reverts the batch, so a low gas limit can only fail a batch, never skip a check.
+    /// @dev Gas ceilings per hook call. SpotPolicy's hooks measure about 64k and 49k with every
+    /// account cold; a hook out of gas reverts the batch, so it can only fail, never skip a check.
     uint256 private constant _POLICY_PRECHECK_GAS = 150_000;
     uint256 internal constant _POLICY_POSTCHECK_GAS = 100_000;
 

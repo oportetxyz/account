@@ -1665,7 +1665,7 @@ contract SpotPolicyTest is BaseTest {
         console2.log("super admin key, second", _keyGas(admin, c));
     }
 
-    /// @dev Measurement 4: `preCheck` and `postCheck` alone, as the account calls them, with the
+    /// @dev `preCheck` and `postCheck` alone, as the account calls them, with the
     /// policy and both tokens cold, then warm, then with a proxied USDC (ERC-1967, as on Base).
     function testGasHookCallsAlone() public {
         _hookCallsGas("plain USDC");
@@ -1726,7 +1726,7 @@ contract SpotPolicyTest is BaseTest {
         console2.log(label, "postCheck, cold", vm.lastCallGas().gasTotalUsed);
     }
 
-    /// @dev Measurement 8: bytes of the signed execution data with and without `declare`.
+    /// @dev bytes of the signed execution data with and without `declare`.
     function testBytesOfDeclare() public {
         ERC7821.Call[] memory hooked =
             _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
@@ -1796,7 +1796,7 @@ contract SpotPolicyTest is BaseTest {
         }
     }
 
-    /// @dev Measurement 6: a super admin batch on the upstream implementation and the changed one.
+    /// @dev a super admin batch on the upstream implementation and the changed one.
     function testGasAdminKeyOnUpstreamAgainstChanged() public {
         address oldImpl = address(new UpstreamIthacaAccount(address(oc)));
         address oldProxy = LibEIP7702.deployProxy(oldImpl, address(this));
