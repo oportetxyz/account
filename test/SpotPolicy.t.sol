@@ -2113,9 +2113,11 @@ contract SpotPolicyTest is BaseTest {
 
     /// @dev `preCheck` and `postCheck` alone, as the account calls them, with the
     /// policy and both tokens cold, then warm, then with a proxied USDC (ERC-1967, as on Base).
+    /// Each run is one external call, so it is one transaction under `--isolate` as in a batch,
+    /// and the account's answers about the running key are mocked, since no batch runs.
     function testGasHookCallsAlone() public {
-        _hookCallsGas("plain USDC");
-        _hookCallsGas("plain USDC, again");
+        this.hookCallsGas("plain USDC");
+        this.hookCallsGas("plain USDC, again");
 
         MockPaymentToken proxied =
             MockPaymentToken(LibClone.deployERC1967(address(new MockPaymentToken())));
@@ -2124,10 +2126,20 @@ contract SpotPolicyTest is BaseTest {
         policy = new SpotPolicy(address(proxied), address(router), attester, REVOKER);
         vm.prank(d.eoa);
         policy.onInstall(k.keyHash, _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)));
-        _hookCallsGas("proxied USDC");
+        this.hookCallsGas("proxied USDC");
     }
 
-    function _hookCallsGas(string memory label) internal {
+    function hookCallsGas(string calldata label) external {
+        vm.mockCall(
+            d.eoa,
+            abi.encodeWithSelector(IthacaAccount.getContextKeyHash.selector),
+            abi.encode(k.keyHash)
+        );
+        vm.mockCall(
+            d.eoa,
+            abi.encodeCall(GuardedExecutor.policyOf, (k.keyHash)),
+            abi.encode(address(policy))
+        );
         ERC7821.Call[] memory c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
         address implementation = address(
             uint160(
@@ -2190,6 +2202,7 @@ contract SpotPolicyTest is BaseTest {
         vm.prank(d.eoa);
         policy.postCheck(k.keyHash, ctx3);
         console2.log(label, "sell postCheck, cold", vm.lastCallGas().gasTotalUsed);
+        vm.clearMockedCalls();
     }
 
     /// @dev bytes of the signed execution data with and without `declare`.
