@@ -316,8 +316,11 @@ contract TransferPolicy is IPolicyHook {
                 recipients[msg.sender][keyHash][e][c.addr] = true;
                 continue;
             }
-            // Two leaves for one token would let the agent pick the cheaper rate.
-            if (rates[msg.sender][keyHash][e][c.addr] != 0) revert AlreadyClaimed(c.addr);
+            // The same leaf again changes nothing, so it passes; another rate for a token
+            // already rated would let the agent pick the cheaper one.
+            uint256 stored = rates[msg.sender][keyHash][e][c.addr];
+            if (stored == c.rate) continue;
+            if (stored != 0) revert AlreadyClaimed(c.addr);
             // An ERC-721 without ERC-165 would pass `transfer` and `approve` shapes; one that
             // does not answer `allowance` never gets a rate.
             if (c.addr != NATIVE) {

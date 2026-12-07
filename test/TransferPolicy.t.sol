@@ -615,17 +615,35 @@ contract TransferPolicyTest is BaseTest {
         _agentReverts(b, abi.encodeWithSelector(TransferPolicy.BadClaim.selector, ATTACKER));
     }
 
-    /// @dev A rate claimed again, such as a second, cheaper leaf for a token already claimed.
+    /// @dev A second, cheaper leaf for a token already claimed is refused: it would let the
+    /// agent pick the rate.
     function testReplayedRateClaimRefused() public {
+        tree.push(L(address(weth), 1));
+        _regrant(_tree(), CAP, 0, address(0), new bytes32[](0));
         _send(_s(address(weth), ALICE, 0.01e18));
         TransferPolicy.Claim[] memory c = new TransferPolicy.Claim[](1);
-        c[0] = _claimIn(_tree(), address(weth), ETH_RATE);
+        c[0] = _claimIn(_tree(), address(weth), 1);
         ERC7821.Call[] memory b = new ERC7821.Call[](2);
         b[0] = _declare(c);
         b[1] = _sendCall(S(address(weth), ALICE, 0.01e18));
         _agentReverts(
             b, abi.encodeWithSelector(TransferPolicy.AlreadyClaimed.selector, address(weth))
         );
+    }
+
+    /// @dev The same rate proof attached again, as a client that does not track what is stored
+    /// would, passes and changes nothing.
+    function testSameRateClaimAgainIsIdempotent() public {
+        _send(_s(address(weth), ALICE, 0.01e18));
+        TransferPolicy.Claim[] memory c = new TransferPolicy.Claim[](1);
+        c[0] = _claimIn(_tree(), address(weth), ETH_RATE);
+        ERC7821.Call[] memory b = new ERC7821.Call[](2);
+        b[0] = _declare(c);
+        b[1] = _sendCall(S(address(weth), ALICE, 0.01e18));
+        _runAgent(b);
+        assertEq(policy.rates(d.eoa, k.keyHash, _epoch(), address(weth)), ETH_RATE);
+        assertEq(_spent(), 60e6);
+        assertEq(weth.balanceOf(ALICE), 0.02e18);
     }
 
     /// @dev A grant replaced: contacts remembered, rates stored and proofs from the old root
