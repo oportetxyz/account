@@ -1115,11 +1115,12 @@ contract SpotPolicyTest is BaseTest {
         assertEq(nft.getApproved(7), address(0));
     }
 
-    /// @dev Token id 0 is encoded where an ERC-20 amount sits, so the guard would read it as a
-    /// zero approval, neither counted nor revoked. A zero approve from a key is refused instead.
-    function _nftIdZeroRefused(ERC7821.Call memory c) internal {
-        _agentReverts(_one(c), _sel(GuardedExecutor.ZeroApproval.selector));
-        assertEq(nft.getApproved(0), address(0));
+    /// @dev Token id 0 is encoded where an ERC-20 amount sits, so the guard reads it as a zero
+    /// approval, neither counted nor revoked. On a plain key this is upstream's behaviour, kept
+    /// as is; only a hooked key's zero approve is refused (`ZeroApproval`).
+    function _nftIdZeroAsUpstream(ERC7821.Call memory c) internal {
+        _runAgent(_one(c));
+        assertEq(nft.getApproved(0), ATTACKER);
     }
 
     /// @dev Review PoC: "stop the agent" done as a policy removal would leave the key with the
@@ -1149,7 +1150,7 @@ contract SpotPolicyTest is BaseTest {
         _runRoot(d, g);
         assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
         _approvalsRefusedWithoutEntries(c, 0);
-        _nftIdZeroRefused(c[3]);
+        _nftIdZeroAsUpstream(c[3]);
     }
 
     /// @dev A revoked policy still set on the key refuses every batch in `preCheck`, token id 0
@@ -1253,7 +1254,7 @@ contract SpotPolicyTest is BaseTest {
         _agentReverts(route, over);
 
         _approvalsRefusedWithoutEntries(c, 1);
-        _nftIdZeroRefused(c[3]);
+        _nftIdZeroAsUpstream(c[3]);
     }
 
     /// @dev A hooked key's batch revokes an approval by approving amount 0 after it. On an

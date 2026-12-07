@@ -702,14 +702,21 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
 
     // ─── Short approve ──────────────────────────────────────────────────
 
-    /// @dev A key's batch with one 36-byte `approve(spender)` and nonzero bytes after it in the
-    /// execution data, where an unchecked read of `amount` lands. The signature covers the call
-    /// data only, so whoever builds the execution data picks those bytes.
-    function _shortApproveReverts(LenientApproveToken t) internal {
-        ERC7821.Call[] memory c =
-            _one(ERC7821.Call(address(t), 0, abi.encodeWithSelector(0x095ea7b3, address(0xBEEF))));
+    /// @dev Runs, on account `a`, a key's batch with one 36-byte `approve(spender)` and nonzero
+    /// bytes after it in the execution data, where an unchecked read of `amount` lands. The
+    /// signature covers the call data only, so whoever builds the execution data picks those
+    /// bytes.
+    function _shortApprove(DelegatedEOA memory a, LenientApproveToken t)
+        internal
+        returns (bool ok, bytes memory ret)
+    {
+        ERC7821.Call[] memory c = _one(
+            ERC7821.Call(address(t), 0, abi.encodeWithSelector(0x095ea7b3, address(0xBEEF)))
+        );
         assertEq(c[0].data.length, 36);
-        bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+        uint256 nonce = a.d.getNonce(0);
+        bytes memory data =
+            abi.encode(c, abi.encodePacked(nonce, _sig(k, a.d.computeDigest(c, nonce))));
         // The call data is the only 36-byte run starting with the approve selector.
         bytes memory needle = c[0].data;
         uint256 at = type(uint256).max;
@@ -720,9 +727,8 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         for (uint256 j = at + 36; j < at + 64; ++j) {
             data[j] = 0xff;
         }
-        vm.expectRevert(GuardedExecutor.ZeroApproval.selector);
-        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
-        assertEq(t.approvals(), 0);
+        (ok, ret) =
+            a.eoa.call(abi.encodeCall(ERC7821.execute, (_ERC7821_BATCH_EXECUTION_MODE, data)));
     }
 
     function _slice(bytes memory b, uint256 start, uint256 n)
@@ -736,16 +742,31 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         }
     }
 
-    function testShortApproveRefusedForPlainKey() public {
+    /// @dev A plain key's short approve does exactly what it does on the deployed upstream
+    /// implementation: same success or revert, same approvals and allowance left.
+    function testShortApprovePlainKeyMatchesUpstream() public {
         LenientApproveToken t = new LenientApproveToken();
-        _runRoot(d, _one(_scope(address(t), bytes4(0x095ea7b3))));
-        _shortApproveReverts(t);
+        _runRoot(d, _two(_scope(address(t), bytes4(0x095ea7b3)), _feeEntry()));
+        DelegatedEOA memory old = _oldAccount();
+        _runRoot(old, _grantCalls());
+        _runRoot(old, _two(_scope(address(t), bytes4(0x095ea7b3)), _feeEntry()));
+
+        (bool okNew, bytes memory retNew) = _shortApprove(d, t);
+        uint256 approvalsNew = t.approvals();
+        (bool okOld, bytes memory retOld) = _shortApprove(old, t);
+        assertEq(okNew, okOld);
+        assertEq(retNew, retOld);
+        assertEq(t.approvals() - approvalsNew, approvalsNew);
+        assertEq(t.allowance(d.eoa, address(0xBEEF)), t.allowance(old.eoa, address(0xBEEF)));
     }
 
     function testShortApproveRefusedForHookedKey() public {
         LenientApproveToken t = new LenientApproveToken();
         _runRoot(d, _two(_scope(address(t), bytes4(0x095ea7b3)), _install(address(open), "")));
-        _shortApproveReverts(t);
+        (bool ok, bytes memory ret) = _shortApprove(d, t);
+        assertFalse(ok);
+        assertEq(ret, _sel(GuardedExecutor.ZeroApproval.selector));
+        assertEq(t.approvals(), 0);
     }
 
     // ─── Signature checkers ─────────────────────────────────────────────
