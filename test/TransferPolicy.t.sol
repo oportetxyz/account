@@ -1646,6 +1646,28 @@ contract TransferPolicyTest is BaseTest {
         assertEq(usdc.balanceOf(to[2]), 1e6);
     }
 
+    /// @dev Uninstalling, when the key's policy is replaced, clears the grant: no fee receiver
+    /// or end date outlives the policy on the key.
+    function testUninstallClearsTheGrant() public {
+        _regrant(_tree(), CAP, 0, RELAY_FEE, new bytes32[](0));
+        (address fee, uint40 ends) = policy.grants(d.eoa, k.keyHash);
+        assertEq(fee, RELAY_FEE);
+        assertGt(ends, 0);
+        ERC7821.Call memory c;
+        TransferPolicy other = new TransferPolicy(address(drop), address(drop).codehash);
+        c.data = abi.encodeCall(
+            GuardedExecutor.setPolicy,
+            (k.keyHash, address(other), _init(_tree(), CAP, 0, address(0), new bytes32[](0)))
+        );
+        _runRoot(d, _one(c));
+        assertEq(d.d.policyOf(k.keyHash), address(other));
+        (fee, ends) = policy.grants(d.eoa, k.keyHash);
+        assertEq(fee, address(0));
+        assertEq(ends, 0);
+        (,, bool installed,,,,) = policy.states(d.eoa, k.keyHash);
+        assertFalse(installed);
+    }
+
     /// @dev A `balanceOf` that reverts or returns short is refused, never read as zero.
     function testBalanceReadFailureRefused() public {
         bytes memory read = abi.encodeWithSelector(0x70a08231, d.eoa);

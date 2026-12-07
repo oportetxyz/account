@@ -183,12 +183,14 @@ contract TransferPolicy is IPolicyHook {
         _approve(keyHash, st.epoch, hashes);
     }
 
-    /// @dev Bumps the epoch, so every remembered contact, stored rate and approved drop dies.
+    /// @dev Bumps the epoch, so every remembered contact, stored rate and approved drop dies,
+    /// and clears the grant's fee receiver and end.
     function onUninstall(bytes32 keyHash) external {
         _requireAdminContext();
         State storage st = states[msg.sender][keyHash];
         st.installed = false;
         ++st.epoch;
+        delete grants[msg.sender][keyHash];
     }
 
     /// @dev The amount is bounded by the account's spend entry for the token, not here.
