@@ -83,6 +83,16 @@ contract FakeAccount {
     }
 }
 
+/// @dev USDT's approve rule: a non-zero approve over a non-zero allowance reverts.
+contract ApproveFromZeroToken is MockPaymentToken {
+    error NonZeroAllowance();
+
+    function approve(address spender, uint256 amount) public override returns (bool) {
+        if (amount != 0 && allowance(msg.sender, spender) != 0) revert NonZeroAllowance();
+        return super.approve(spender, amount);
+    }
+}
+
 /// @dev An ERC-721 whose ERC-165 answer costs about 20,000 gas, as a proxied one reading
 /// cold slots might.
 contract HeavyProbeNFT is MockNFT {
@@ -2879,5 +2889,36 @@ contract SpotPolicyTest is BaseTest {
             vm.revertToState(snap);
         }
         assertGt(landed, 0);
+    }
+
+    // ─── A USDT-style token with a standing router allowance ────────────
+
+    /// @dev Listing limit, kept by decision: a token that refuses a non-zero approve over a
+    /// non-zero allowance (USDT's rule) cannot be sold while the user holds a standing allowance
+    /// to the router, given outside the grant. The batch's shape is fixed at one approve, and a
+    /// hooked key's zero approve is refused, so the policy cannot clear it; the user does, with
+    /// one root call. Buys are unaffected, and every agent swap leaves the allowance at zero.
+    function testUsdtStyleSellBlockedByStandingAllowanceUntilUserClears() public {
+        ApproveFromZeroToken t = new ApproveFromZeroToken();
+        _swap(_fair(address(usdc), 100e6, address(t), 50e18));
+        assertEq(t.allowance(d.eoa, address(router)), 0);
+
+        vm.prank(d.eoa);
+        t.approve(address(router), 5);
+        _swapReverts(
+            _fair(address(t), 10e18, address(usdc), 20e6),
+            _sel(ApproveFromZeroToken.NonZeroAllowance.selector)
+        );
+
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(address(t), 0, abi.encodeWithSelector(0x095ea7b3, address(router), 0))
+            )
+        );
+        _swap(_fair(address(t), 10e18, address(usdc), 20e6));
+        (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(t));
+        assertEq(units, 40e18);
+        assertEq(t.allowance(d.eoa, address(router)), 0);
     }
 }

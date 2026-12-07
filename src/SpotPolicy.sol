@@ -21,6 +21,9 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// Immutable, no owner.
 /// @dev A token that is both an ERC-20 and an ERC-721 (ERC-404 style) answers like an ERC-20 and
 /// is not detected here; keeping it out is a listing matter (the blacklist and the attester).
+/// A token that refuses a non-zero approve over a non-zero allowance (USDT's rule) cannot be sold
+/// while the user holds a standing allowance to the router from outside the grant: the batch has
+/// one approve and a hooked key's zero approve is refused. The user clears it with a root call.
 contract SpotPolicy is IPolicyHook {
     enum Period {
         Day,
