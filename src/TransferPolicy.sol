@@ -242,7 +242,7 @@ contract TransferPolicy is IPolicyHook {
     }
 
     /// @dev Reads the batch's shape only, under the account's 150,000 gas: about 2.6k per USDC
-    /// send, so a batch holds at most 52 USDC sends or 91 native sends.
+    /// send, so a batch holds at most 50 USDC sends; native sends parse cheaper and fit more.
     function preCheck(bytes32 keyHash, address, uint256, ERC7821.Call[] calldata calls)
         external
         returns (bytes memory)
