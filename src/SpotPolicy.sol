@@ -85,6 +85,8 @@ contract SpotPolicy is IPolicyHook {
     error NotOneSideUsdc();
     error BadAttestation();
     error AttestationExpired();
+    /// @dev The attestation's expiry is more than `MAX_QUOTE_LIFE` past the block.
+    error QuoteTooLong();
     error SpentTooMuch();
     error BelowMinOut();
     error OverLimit();
@@ -112,6 +114,9 @@ contract SpotPolicy is IPolicyHook {
         bytes4(keccak256("exec(address,address,uint256,address,bytes)"));
 
     bytes4 internal constant _ERC721_INTERFACE = 0x80ac58cd;
+
+    /// @dev The longest a quote may live, so a leaked or hoarded one cannot wait for its moment.
+    uint256 public constant MAX_QUOTE_LIFE = 10 minutes;
 
     /// @dev Transient marker from `preCheck` to `postCheck`, per account and key.
     uint256 internal constant _HOOK_SEED = uint256(keccak256("SpotPolicy.hook"));
@@ -507,6 +512,7 @@ contract SpotPolicy is IPolicyHook {
         view
     {
         if (block.timestamp > s.expiry) revert AttestationExpired();
+        if (s.expiry > block.timestamp + MAX_QUOTE_LIFE) revert QuoteTooLong();
         bytes32 digest = attestationDigest(
             msg.sender, keyHash, s.tokenIn, s.amountIn, s.tokenOut, s.minOut, s.expiry, seq, route
         );

@@ -341,8 +341,9 @@ contract SpotPolicyTest is BaseTest {
         a.tokenOut = tokenOut;
         a.declaredMin = out * 99 / 100;
         a.attestedMin = a.declaredMin;
-        // A fresh expiry per quote, so two equal swaps carry two attestations.
-        a.expiry = block.timestamp + 60 + ++attestations;
+        // A fresh expiry per quote, so two equal swaps carry two attestations, inside the
+        // ten-minute ceiling.
+        a.expiry = block.timestamp + 60 + ++attestations % 512;
         a.signerKey = attesterKey;
         a.payTo = d.eoa;
         a.payOut = out;
@@ -2920,5 +2921,20 @@ contract SpotPolicyTest is BaseTest {
         (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(t));
         assertEq(units, 40e18);
         assertEq(t.allowance(d.eoa, address(router)), 0);
+    }
+
+    // ─── A quote lives at most ten minutes ──────────────────────────────
+
+    /// @dev An attestation whose expiry is more than `MAX_QUOTE_LIFE` past the block is refused,
+    /// so a leaked or hoarded quote cannot wait for a better moment. At the boundary it passes.
+    function testQuoteExpiryCeiling() public {
+        assertEq(policy.MAX_QUOTE_LIFE(), 10 minutes);
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.expiry = block.timestamp + 10 minutes + 1;
+        _swapReverts(a, _sel(SpotPolicy.QuoteTooLong.selector));
+        a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.expiry = block.timestamp + 10 minutes;
+        _swap(a);
+        assertEq(_spent(), 100e6);
     }
 }
