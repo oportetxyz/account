@@ -24,6 +24,7 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// A token that refuses a non-zero approve over a non-zero allowance (USDT's rule) cannot be sold
 /// while the user holds a standing allowance to the router from outside the grant: the batch has
 /// one approve and a hooked key's zero approve is refused. The user clears it with a root call.
+/// A token that refuses `approve(spender, 0)` buys but never sells: the account's reset reverts.
 contract SpotPolicy is IPolicyHook {
     enum Period {
         Day,

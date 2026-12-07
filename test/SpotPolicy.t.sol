@@ -93,6 +93,14 @@ contract ApproveFromZeroToken is MockPaymentToken {
     }
 }
 
+/// @dev Refuses a zero approval, as some older tokens do.
+contract NoZeroApprove is MockPaymentToken {
+    function approve(address spender, uint256 amount) public override returns (bool) {
+        require(amount != 0, "zero");
+        return super.approve(spender, amount);
+    }
+}
+
 /// @dev An ERC-721 whose ERC-165 answer costs about 20,000 gas, as a proxied one reading
 /// cold slots might.
 contract HeavyProbeNFT is MockNFT {
@@ -2971,5 +2979,50 @@ contract SpotPolicyTest is BaseTest {
         a.expiry = block.timestamp + 10 minutes;
         _swap(a);
         assertEq(_spent(), 100e6);
+    }
+
+    // ─── Listing limits (audit round 2, A4 lane) ────────────────────────
+
+    /// @dev `testA4_UsdtStyleStandingAllowanceBlocksAgentSell`: a handed-over USDT-style holding
+    /// sells with no standing router allowance and is refused with one; a documented limit.
+    function testUsdtStyleStandingAllowanceBlocksAgentSell() public {
+        ApproveFromZeroToken usdt = new ApproveFromZeroToken();
+        usdt.mint(d.eoa, 1_000e6);
+        seeds.push(SpotPolicy.Holding(address(usdt), 1_000e6, 1_000e6));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+            )
+        );
+        uint256 snap = vm.snapshotState();
+        _swap(_fair(address(usdt), 100e6, address(usdc), 100e6));
+        vm.revertToState(snap);
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(usdt), 0, abi.encodeWithSelector(0x095ea7b3, address(router), 5e6)
+                )
+            )
+        );
+        _swapReverts(
+            _fair(address(usdt), 100e6, address(usdc), 100e6),
+            _sel(ApproveFromZeroToken.NonZeroAllowance.selector)
+        );
+    }
+
+    /// @dev `testA4_NoZeroApproveTokenCannotBeSold`: a token that refuses `approve(spender, 0)`
+    /// buys, since the buy approves USDC, but never sells: the account's reset after the batch
+    /// reverts. A documented limit; the attester should not quote such a token.
+    function testNoZeroApproveTokenCannotBeSold() public {
+        NoZeroApprove t = new NoZeroApprove();
+        _swap(_fair(address(usdc), 100e6, address(t), 1e18));
+        ERC7821.Call[] memory c = _swapCalls(_fair(address(t), 1e18, address(usdc), 100e6));
+        bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+        vm.expectRevert();
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(t));
+        assertEq(units, 1e18);
     }
 }
