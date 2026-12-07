@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.4;
+
+import {ERC7821} from "solady/accounts/ERC7821.sol";
+import {IPolicyHook} from "../../../src/interfaces/IPolicyHook.sol";
+
+/// @dev WARNING! These mocks are strictly intended for testing purposes only.
+/// Do NOT copy anything here into production code unless you really know what you are doing.
+
+/// @dev Lets every batch through, so the account's own rules are what is tested.
+contract AllowAllPolicy is IPolicyHook {
+    function onInstall(bytes32, bytes calldata) external {}
+
+    function onUninstall(bytes32) external {}
+
+    function preCheck(bytes32, address, uint256, ERC7821.Call[] calldata)
+        external
+        pure
+        returns (bytes memory)
+    {
+        return "";
+    }
+
+    function postCheck(bytes32, bytes calldata) external pure {}
+
+    function checkPay(bytes32, address, uint256, address) external pure {}
+}
+
+/// @dev Records what the account passes to each hook, and refuses any of them on demand.
+contract RecordingPolicy is IPolicyHook {
+    error Refused();
+
+    bytes32 public installedKey;
+    bytes public installedData;
+    uint256 public uninstalls;
+
+    /// @dev Hashes, not copies: each hook runs under the account's gas cap.
+    bytes32 public preHash;
+    bytes32 public postHash;
+    uint256 public postLength;
+    bytes32 public payHash;
+
+    bool public refusePre;
+    bool public refusePost;
+    bool public refusePay;
+    /// @dev When nonzero, `preCheck` returns this many zero bytes.
+    uint256 public returnSize;
+
+    function refuse(bool pre, bool post, bool pay) external {
+        refusePre = pre;
+        refusePost = post;
+        refusePay = pay;
+    }
+
+    function setReturnSize(uint256 n) external {
+        returnSize = n;
+    }
+
+    function onInstall(bytes32 keyHash, bytes calldata initData) external {
+        installedKey = keyHash;
+        installedData = initData;
+    }
+
+    function onUninstall(bytes32) external {
+        ++uninstalls;
+    }
+
+    function preCheck(
+        bytes32 keyHash,
+        address msgSender,
+        uint256 value,
+        ERC7821.Call[] calldata calls
+    ) external returns (bytes memory) {
+        if (refusePre) revert Refused();
+        preHash = keccak256(abi.encode(keyHash, msgSender, value, calls));
+        if (returnSize != 0) return new bytes(returnSize);
+        return abi.encode(keyHash, calls.length);
+    }
+
+    function postCheck(bytes32, bytes calldata hookData) external {
+        if (refusePost) revert Refused();
+        postHash = keccak256(hookData);
+        postLength = hookData.length;
+    }
+
+    function checkPay(bytes32 keyHash, address token, uint256 amount, address recipient) external {
+        if (refusePay) revert Refused();
+        payHash = keccak256(abi.encode(keyHash, token, amount, recipient));
+    }
+}
+
+/// @dev Tries to run a batch the agent key signed while its own hook is running.
+contract ReenterPolicy is IPolicyHook {
+    address public account;
+    bytes public executionData;
+
+    function onInstall(bytes32, bytes calldata) external {}
+
+    function onUninstall(bytes32) external {}
+
+    function arm(address a, bytes calldata data) external {
+        account = a;
+        executionData = data;
+    }
+
+    function preCheck(bytes32, address, uint256, ERC7821.Call[] calldata)
+        external
+        returns (bytes memory)
+    {
+        if (executionData.length != 0) {
+            bytes memory data = executionData;
+            delete executionData;
+            ERC7821(payable(account))
+                .execute(0x0100000000007821000100000000000000000000000000000000000000000000, data);
+        }
+        return "";
+    }
+
+    function postCheck(bytes32, bytes calldata) external pure {}
+
+    function checkPay(bytes32, address, uint256, address) external pure {}
+}
+
+/// @dev A broken policy: a 4 KB return from `preCheck` (over the cap, inside the gas ceiling),
+/// or all gas burned in every hook.
+contract GriefPolicy is IPolicyHook {
+    bool public burn;
+
+    constructor(bool burn_) {
+        burn = burn_;
+    }
+
+    function onInstall(bytes32, bytes calldata) external {}
+
+    function onUninstall(bytes32) external view {
+        if (burn) _burn();
+    }
+
+    function preCheck(bytes32, address, uint256, ERC7821.Call[] calldata)
+        external
+        view
+        returns (bytes memory)
+    {
+        if (burn) _burn();
+        return new bytes(4096);
+    }
+
+    function postCheck(bytes32, bytes calldata) external pure {}
+
+    function checkPay(bytes32, address, uint256, address) external pure {}
+
+    function _burn() internal view {
+        while (gasleft() > 0) {}
+    }
+}
+
+/// @dev A call target that submits a call it was armed with, such as a second signed batch.
+contract RouteTarget {
+    address public to;
+    bytes public data;
+
+    function arm(address to_, bytes calldata data_) external {
+        to = to_;
+        data = data_;
+    }
+
+    function onRoute() external {
+        (bool ok, bytes memory ret) = to.call(data);
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+    }
+}

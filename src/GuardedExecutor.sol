@@ -13,6 +13,7 @@ import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 import {FixedPointMathLib as Math} from "solady/utils/FixedPointMathLib.sol";
 import {DateTimeLib} from "solady/utils/DateTimeLib.sol";
 import {ICallChecker} from "./interfaces/ICallChecker.sol";
+import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
 
 /// @title GuardedExecutor
 /// @notice Mixin for spend limits and calldata execution guards.
@@ -104,6 +105,9 @@ abstract contract GuardedExecutor is ERC7821 {
     /// @dev Super admin keys can spend anything.
     error SuperAdminCanSpendAnything();
 
+    /// @dev A hooked key called the account, or a batch ran while a hook was running.
+    error PolicyForbidden();
+
     ////////////////////////////////////////////////////////////////////////
     // Events
     ////////////////////////////////////////////////////////////////////////
@@ -119,6 +123,9 @@ abstract contract GuardedExecutor is ERC7821 {
 
     /// @dev Emitted when a spend limit is removed.
     event SpendLimitRemoved(bytes32 keyHash, address token, SpendPeriod period);
+
+    /// @dev Emitted when the policy hook of `keyHash` is set. Zero means it was removed.
+    event PolicySet(bytes32 keyHash, address policy);
 
     ////////////////////////////////////////////////////////////////////////
     // Constants
@@ -181,6 +188,8 @@ abstract contract GuardedExecutor is ERC7821 {
         SpendStorage spends;
         /// @dev Mapping of 3rd-party checkers for determining if an address can execute a function.
         EnumerableMapLib.AddressToAddressMap callCheckers;
+        /// @dev The key's policy hook, called around each of its batches.
+        address policy;
     }
 
     /// @dev Returns the storage pointer.
@@ -224,19 +233,35 @@ abstract contract GuardedExecutor is ERC7821 {
     ///    `keyHash` in order for it to spend tokens.
     /// Note: Called internally in ERC7821, which coalesce zero-address `target`s to `address(this)`.
     function _execute(Call[] calldata calls, bytes32 keyHash) internal virtual override {
+        if (_policyLocked()) revert PolicyForbidden();
         // If self-execute or super admin, don't care about the spend permissions.
         if (keyHash == bytes32(0) || _isSuperAdmin(keyHash)) {
             return ERC7821._execute(calls, keyHash);
         }
 
         SpendStorage storage spends = _getGuardedExecutorKeyStorage(keyHash).spends;
+        address policy = _getGuardedExecutorKeyStorage(keyHash).policy;
+        bytes memory context;
+        if (policy != address(0)) {
+            // Held until after `postCheck`, so no batch and no `pay` runs inside this one.
+            _setPolicyLock(true);
+            context = abi.decode(
+                _callHook(
+                    policy,
+                    _POLICY_PRECHECK_GAS,
+                    abi.encodeCall(IPolicyHook.preCheck, (keyHash, msg.sender, msg.value, calls))
+                ),
+                (bytes)
+            );
+        }
         _ExecuteTemps memory t;
 
         // Collect all ERC20 tokens that need to be guarded,
         // and initialize their transfer amounts as zero.
         // Used for the check on their before and after balances, in case the batch calls
         // some contract that is authorized to transfer out tokens on behalf of the eoa.
-        uint256 n = spends.tokens.length();
+        // A hooked key's spend entries count `pay` only, so its batch reads none of them.
+        uint256 n = policy == address(0) ? spends.tokens.length() : 0;
         for (uint256 i; i < n; ++i) {
             address token = spends.tokens.at(i);
             if (token != address(0)) {
@@ -299,6 +324,7 @@ abstract contract GuardedExecutor is ERC7821 {
         // Collect the ERC20 balances before the batch execution.
         uint256[] memory balancesBefore = DynamicArrayLib.malloc(t.erc20s.length());
         for (uint256 i; i < t.erc20s.length(); ++i) {
+            if (policy != address(0)) break;
             address token = t.erc20s.getAddress(i);
             balancesBefore.set(i, SafeTransferLib.balanceOf(token, address(this)));
         }
@@ -308,7 +334,10 @@ abstract contract GuardedExecutor is ERC7821 {
 
         // Perform after the `_execute`, so that in the case where `calls`
         // contain a `setSpendLimit`, it will affect the `_incrementSpent`.
-        _incrementSpent(spends.spends[address(0)], address(0), totalNativeSpend);
+        // A hooked key's batch is bounded by its policy; its spend entries count `pay` only.
+        if (policy == address(0)) {
+            _incrementSpent(spends.spends[address(0)], address(0), totalNativeSpend);
+        }
 
         // Revoke all non-zero approvals that have been made.
         // As spend permissions are whitelist style, we need to make sure that
@@ -328,6 +357,7 @@ abstract contract GuardedExecutor is ERC7821 {
         for (uint256 i; i < t.erc20s.length(); ++i) {
             address token = t.erc20s.getAddress(i);
             TokenSpendStorage storage tokenSpends = spends.spends[token];
+            if (policy != address(0)) break; // Counted by the policy, see above.
             _incrementSpent(
                 tokenSpends,
                 token,
@@ -345,6 +375,15 @@ abstract contract GuardedExecutor is ERC7821 {
                 )
             );
         }
+
+        if (policy != address(0)) {
+            _callHook(
+                policy,
+                _POLICY_POSTCHECK_GAS,
+                abi.encodeCall(IPolicyHook.postCheck, (keyHash, context))
+            );
+            _setPolicyLock(false);
+        }
     }
 
     /// @dev Override to add a check on `keyHash`.
@@ -356,6 +395,11 @@ abstract contract GuardedExecutor is ERC7821 {
     {
         if (!canExecute(keyHash, target, data)) {
             revert UnauthorizedCall(keyHash, target, data);
+        }
+        // A hooked key never reaches the account's own setters.
+        if (target == address(this) && _getGuardedExecutorKeyStorage(keyHash).policy != address(0))
+        {
+            revert PolicyForbidden();
         }
         ERC7821._execute(target, value, data, keyHash);
     }
@@ -414,6 +458,33 @@ abstract contract GuardedExecutor is ERC7821 {
         checkers.update(target, checker, checker != address(0), 2048);
 
         emit CallCheckerSet(keyHash, target, checker);
+    }
+
+    /// @dev Sets the policy hook of `keyHash` and installs it with `initData`; zero removes it.
+    /// The old policy's `onUninstall` is called with capped gas and may fail, so a broken policy
+    /// can always be removed; its rows die with the epoch the next install bumps.
+    function setPolicy(bytes32 keyHash, address policy, bytes calldata initData)
+        public
+        virtual
+        onlyThis
+        checkKeyHashIsNonZero(keyHash)
+    {
+        if (_isSuperAdmin(keyHash)) revert SuperAdminCanSpendAnything();
+        GuardedExecutorKeyStorage storage $ = _getGuardedExecutorKeyStorage(keyHash);
+        address old = $.policy;
+        _setPolicyLock(true);
+        if (old != address(0)) {
+            bytes memory data = abi.encodeCall(IPolicyHook.onUninstall, (keyHash));
+            // Assembly so a revert or any return data from a broken policy is ignored.
+            // Equivalent Solidity: `old.call{gas: _POLICY_UNINSTALL_GAS}(data);`, result unused.
+            assembly ("memory-safe") {
+                pop(call(_POLICY_UNINSTALL_GAS, old, 0, add(data, 0x20), mload(data), 0x00, 0x00))
+            }
+        }
+        $.policy = policy;
+        if (policy != address(0)) IPolicyHook(policy).onInstall(keyHash, initData);
+        _setPolicyLock(false);
+        emit PolicySet(keyHash, policy);
     }
 
     /// @dev Sets the spend limit of `token` for `keyHash` for `period`.
@@ -568,6 +639,11 @@ abstract contract GuardedExecutor is ERC7821 {
         }
     }
 
+    /// @dev Returns the policy hook of `keyHash`, or zero.
+    function policyOf(bytes32 keyHash) public view virtual returns (address) {
+        return _getGuardedExecutorKeyStorage(keyHash).policy;
+    }
+
     /// @dev Returns spend and execute infos for each provided key hash in the same order.
     function spendAndExecuteInfos(bytes32[] calldata keyHashes)
         public
@@ -634,6 +710,67 @@ abstract contract GuardedExecutor is ERC7821 {
     function _packCanExecute(address target, bytes4 fnSel) internal pure returns (bytes32 result) {
         assembly ("memory-safe") {
             result := or(shl(96, target), shr(224, fnSel))
+        }
+    }
+
+    /// @dev Transient lock held from before `preCheck` to after `postCheck`.
+    uint256 private constant _POLICY_LOCK_SLOT = uint256(keccak256("ithaca.policy.lock"));
+
+    /// @dev Bounds a hook's return and revert data, so a policy cannot make the account copy
+    /// an unbounded amount into memory: 512 bytes of `hookData` plus its ABI offset and length.
+    uint256 private constant _POLICY_RETURN_CAP = 576;
+
+    /// @dev Gas ceilings per hook call. The spot policy measures 28,400 and 15,300 cold; a hook
+    /// out of gas reverts the batch, so a low gas limit can only fail a batch, never skip a check.
+    uint256 private constant _POLICY_PRECHECK_GAS = 150_000;
+    uint256 internal constant _POLICY_POSTCHECK_GAS = 100_000;
+
+    uint256 private constant _POLICY_UNINSTALL_GAS = 100_000;
+
+    /// @dev Calls a hook; bubbles its revert (cut to the cap) and refuses an oversized return.
+    function _callHook(address policy, uint256 gasCap, bytes memory data)
+        internal
+        returns (bytes memory ret)
+    {
+        // Assembly so the account copies at most `_POLICY_RETURN_CAP` bytes of what the policy
+        // returns or reverts with. Equivalent Solidity:
+        // `(bool ok, bytes memory r) = policy.call{gas: gasCap}(data);`
+        // `if (!ok) revert(r[:min(r.length, cap)]);`
+        // `if (r.length > cap) revert PolicyForbidden();` `ret = r;`
+        assembly ("memory-safe") {
+            let ok := call(gasCap, policy, 0, add(data, 0x20), mload(data), 0x00, 0x00)
+            let n := returndatasize()
+            if iszero(ok) {
+                if gt(n, _POLICY_RETURN_CAP) { n := _POLICY_RETURN_CAP }
+                returndatacopy(mload(0x40), 0x00, n)
+                revert(mload(0x40), n)
+            }
+            if gt(n, _POLICY_RETURN_CAP) {
+                mstore(0x00, 0xa157d1cf) // `PolicyForbidden()`.
+                revert(0x1c, 0x04)
+            }
+            ret := mload(0x40)
+            mstore(ret, n)
+            returndatacopy(add(ret, 0x20), 0x00, n)
+            mstore(0x40, and(add(add(ret, 0x3f), n), not(0x1f)))
+        }
+    }
+
+    /// @dev Sets the transient policy lock.
+    function _setPolicyLock(bool locked) internal {
+        uint256 slot = _POLICY_LOCK_SLOT;
+        // Assembly for transient storage. Equivalent Solidity: `transient bool lock = locked;`
+        assembly ("memory-safe") {
+            tstore(slot, locked)
+        }
+    }
+
+    /// @dev Returns if a hook is running, or a hooked batch is between its two checks.
+    function _policyLocked() internal view returns (bool locked) {
+        uint256 slot = _POLICY_LOCK_SLOT;
+        // Assembly for transient storage. Equivalent Solidity: `locked = lock;`
+        assembly ("memory-safe") {
+            locked := tload(slot)
         }
     }
 

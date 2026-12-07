@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.4;
+
+import "./Base.t.sol";
+import {UpstreamIthacaAccount} from "./upstream/UpstreamIthacaAccount.sol";
+import {
+    AllowAllPolicy,
+    RecordingPolicy,
+    ReenterPolicy,
+    GriefPolicy,
+    RouteTarget
+} from "./utils/mocks/MockPolicyHooks.sol";
+import {MockCallChecker} from "./utils/mocks/MockCallChecker.sol";
+import {SafeSingletonDeployer} from "../deploy/SafeSingletonDeployer.sol";
+
+/// @dev The per-key policy hook on the account, with mock policies only.
+contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
+    MockPaymentToken usdc;
+    RecordingPolicy rec;
+    AllowAllPolicy open;
+
+    DelegatedEOA d;
+    PassKey k;
+
+    address constant FEE_TO = address(0xFEE);
+    uint256 constant FEE_CAP = 5e6;
+
+    event PolicySet(bytes32 keyHash, address policy);
+
+    function setUp() public override {
+        super.setUp();
+        usdc = new MockPaymentToken();
+        rec = new RecordingPolicy();
+        open = new AllowAllPolicy();
+        d = _randomEIP7702DelegatedEOA();
+        k = _randomSecp256k1PassKey();
+        usdc.mint(d.eoa, 1_000e6);
+        _runRoot(d, _grantCalls());
+    }
+
+    // ─── Helpers ────────────────────────────────────────────────────────
+
+    /// @dev Authorizes `k` with a call scope on USDC transfers and on `targetFunction`.
+    function _grantCalls() internal view returns (ERC7821.Call[] memory c) {
+        c = new ERC7821.Call[](3);
+        c[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k.k);
+        c[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(usdc),
+            bytes4(keccak256("transfer(address,uint256)")),
+            true
+        );
+        c[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(this),
+            this.targetFunction.selector,
+            true
+        );
+    }
+
+    function _install(address hook, bytes memory initData)
+        internal
+        view
+        returns (ERC7821.Call memory c)
+    {
+        c.data = abi.encodeCall(GuardedExecutor.setPolicy, (k.keyHash, hook, initData));
+    }
+
+    function _scope(address target, bytes4 fnSel) internal view returns (ERC7821.Call memory c) {
+        c.data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k.keyHash, target, fnSel, true
+        );
+    }
+
+    function _feeEntry() internal view returns (ERC7821.Call memory c) {
+        c.data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            k.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            FEE_CAP
+        );
+    }
+
+    function _one(ERC7821.Call memory c) internal pure returns (ERC7821.Call[] memory a) {
+        a = new ERC7821.Call[](1);
+        a[0] = c;
+    }
+
+    function _two(ERC7821.Call memory c0, ERC7821.Call memory c1)
+        internal
+        pure
+        returns (ERC7821.Call[] memory a)
+    {
+        a = new ERC7821.Call[](2);
+        a[0] = c0;
+        a[1] = c1;
+    }
+
+    function _target(bytes memory payload) internal view returns (ERC7821.Call memory c) {
+        c.to = address(this);
+        c.data = abi.encodeWithSelector(this.targetFunction.selector, payload);
+    }
+
+    function _runRoot(DelegatedEOA memory a, ERC7821.Call[] memory calls) internal {
+        uint256 nonce = a.d.getNonce(0);
+        bytes memory sig = _sig(a, a.d.computeDigest(calls, nonce));
+        a.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(calls, abi.encodePacked(nonce, sig)));
+    }
+
+    function _signedByAgent(ERC7821.Call[] memory calls, uint256 nonce)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes memory sig = _sig(k, d.d.computeDigest(calls, nonce));
+        return abi.encode(calls, abi.encodePacked(nonce, sig));
+    }
+
+    function _runAgent(ERC7821.Call[] memory calls) internal {
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, _signedByAgent(calls, d.d.getNonce(0)));
+    }
+
+    /// @dev Builds and signs first: expectRevert binds to the next call, and building reads views.
+    function _agentReverts(ERC7821.Call[] memory calls, bytes memory err) internal {
+        bytes memory data = _signedByAgent(calls, d.d.getNonce(0));
+        vm.expectRevert(err);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+    }
+
+    function _agentIntent(ERC7821.Call[] memory calls, uint256 fee, address recipient)
+        internal
+        view
+        returns (Orchestrator.Intent memory u)
+    {
+        u.eoa = d.eoa;
+        u.nonce = d.d.getNonce(0);
+        u.executionData = abi.encode(calls);
+        u.paymentToken = address(usdc);
+        u.paymentAmount = fee;
+        u.paymentMaxAmount = fee;
+        u.paymentRecipient = recipient;
+        u.combinedGas = 10_000_000;
+        u.signature = _sig(k, u);
+    }
+
+    function _sel(bytes4 selector) internal pure returns (bytes memory) {
+        return abi.encodePacked(selector);
+    }
+
+    // ─── Install, replace, remove ───────────────────────────────────────
+
+    function testSetPolicyInstallsAndEmits() public {
+        vm.expectEmit(true, true, true, true, d.eoa);
+        emit PolicySet(k.keyHash, address(rec));
+        _runRoot(d, _one(_install(address(rec), hex"c0ffee")));
+
+        assertEq(d.d.policyOf(k.keyHash), address(rec));
+        assertEq(rec.installedKey(), k.keyHash);
+        assertEq(rec.installedData(), hex"c0ffee");
+        assertEq(rec.uninstalls(), 0);
+    }
+
+    function testReplaceAndRemoveUninstallTheOldPolicy() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+
+        vm.expectEmit(true, true, true, true, d.eoa);
+        emit PolicySet(k.keyHash, address(open));
+        _runRoot(d, _one(_install(address(open), "")));
+        assertEq(rec.uninstalls(), 1);
+        assertEq(d.d.policyOf(k.keyHash), address(open));
+
+        _runRoot(d, _one(_install(address(rec), "")));
+        vm.expectEmit(true, true, true, true, d.eoa);
+        emit PolicySet(k.keyHash, address(0));
+        _runRoot(d, _one(_install(address(0), "")));
+        assertEq(rec.uninstalls(), 2);
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+    }
+
+    function testSetPolicyOnlyBySelf() public {
+        vm.expectRevert(GuardedExecutor.Unauthorized.selector);
+        d.d.setPolicy(k.keyHash, address(open), "");
+    }
+
+    function testSetPolicyOnSuperAdminRefused() public {
+        PassKey memory admin = _randomSecp256k1PassKey();
+        admin.k.isSuperAdmin = true;
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(0), 0, abi.encodeWithSelector(IthacaAccount.authorize.selector, admin.k)
+                )
+            )
+        );
+
+        ERC7821.Call[] memory c = _one(_install(address(open), ""));
+        c[0].data = abi.encodeCall(GuardedExecutor.setPolicy, (admin.keyHash, address(open), ""));
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(c, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(c, nonce))));
+        vm.expectRevert(GuardedExecutor.SuperAdminCanSpendAnything.selector);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+    }
+
+    /// @dev A key with a call scope on `setPolicy` still cannot install: the hooked key never
+    /// reaches the account's setters, and an unhooked one installs only what the root allows.
+    function testHookedKeyCannotCallAccountSetters() public {
+        _runRoot(d, _two(_scope(d.eoa, _ANY_FN_SEL), _install(address(open), "")));
+
+        ERC7821.Call[] memory c = _one(_install(address(0), ""));
+        c[0].to = d.eoa;
+        _agentReverts(c, _sel(GuardedExecutor.PolicyForbidden.selector));
+
+        // Control: the same call scope with no policy reaches the setter.
+        _runRoot(d, _one(_install(address(0), "")));
+        c[0].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            k.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            1
+        );
+        _runAgent(c);
+    }
+
+    // ─── Around each batch ──────────────────────────────────────────────
+
+    function testHooksRunAroundTheBatch() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        ERC7821.Call[] memory c = _two(_target("a"), _transferCall(address(usdc), FEE_TO, 1e6));
+
+        bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+        vm.prank(address(0xCA11));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+
+        assertEq(rec.preHash(), keccak256(abi.encode(k.keyHash, address(0xCA11), uint256(0), c)));
+        assertEq(rec.postHash(), keccak256(abi.encode(k.keyHash, uint256(2))));
+        assertEq(usdc.balanceOf(FEE_TO), 1e6);
+    }
+
+    function testPreCheckRevertRefusesTheBatch() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        rec.refuse(true, false, false);
+        _agentReverts(
+            _one(_transferCall(address(usdc), FEE_TO, 1e6)), _sel(RecordingPolicy.Refused.selector)
+        );
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+    }
+
+    function testPostCheckRevertUndoesTheBatch() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        rec.refuse(false, true, false);
+        _agentReverts(
+            _one(_transferCall(address(usdc), FEE_TO, 1e6)), _sel(RecordingPolicy.Refused.selector)
+        );
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+    }
+
+    /// @dev A hooked key's batch is bounded by its policy, not by the account's spend entries.
+    function testHookedKeySkipsSpendEntries() public {
+        ERC7821.Call[] memory c = _one(_transferCall(address(usdc), FEE_TO, 1e6));
+        _agentReverts(c, _sel(GuardedExecutor.NoSpendPermissions.selector));
+
+        _runRoot(d, _one(_install(address(open), "")));
+        _runAgent(c);
+        assertEq(usdc.balanceOf(FEE_TO), 1e6);
+
+        // An entry set for fees does not count the batch either.
+        _runRoot(d, _one(_feeEntry()));
+        _runAgent(_one(_transferCall(address(usdc), FEE_TO, 100e6)));
+        assertEq(d.d.spendInfos(k.keyHash)[0].currentSpent, 0);
+    }
+
+    /// @dev `preCheck` may return up to 512 bytes of `hookData`; more is refused.
+    function testFuzzReturnCap(uint256 n) public {
+        n = _bound(n, 1, 2048);
+        _runRoot(d, _one(_install(address(rec), "")));
+        rec.setReturnSize(n);
+        ERC7821.Call[] memory c = _one(_target("a"));
+        if (n > 512) {
+            _agentReverts(c, _sel(GuardedExecutor.PolicyForbidden.selector));
+            return;
+        }
+        _runAgent(c);
+        assertEq(rec.postLength(), n);
+    }
+
+    function testHookCannotReenterExecute() public {
+        ReenterPolicy bad = new ReenterPolicy();
+        _runRoot(d, _one(_install(address(bad), "")));
+
+        ERC7821.Call[] memory outer = _one(_target("outer"));
+        ERC7821.Call[] memory inner = _one(_target("inner"));
+        uint256 nonce = d.d.getNonce(0);
+        bad.arm(d.eoa, _signedByAgent(inner, nonce + 1));
+        bytes memory outerData = _signedByAgent(outer, nonce);
+        vm.expectRevert(GuardedExecutor.PolicyForbidden.selector);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, outerData);
+    }
+
+    /// @dev A call inside a hooked batch submits a second batch signed by the same key.
+    function testNestedBatchRefused() public {
+        RouteTarget route = new RouteTarget();
+        _runRoot(
+            d,
+            _two(_scope(address(route), RouteTarget.onRoute.selector), _install(address(open), ""))
+        );
+
+        uint256 nonce = d.d.getNonce(0);
+        route.arm(
+            d.eoa,
+            abi.encodeCall(
+                ERC7821.execute,
+                (_ERC7821_BATCH_EXECUTION_MODE, _signedByAgent(_one(_target("inner")), nonce + 1))
+            )
+        );
+        ERC7821.Call memory c;
+        c.to = address(route);
+        c.data = abi.encodeCall(RouteTarget.onRoute, ());
+        _agentReverts(_one(c), _sel(GuardedExecutor.PolicyForbidden.selector));
+    }
+
+    /// @dev A fee cannot be taken by an intent submitted from inside a hooked batch.
+    function testNestedPayRefused() public {
+        RouteTarget route = new RouteTarget();
+        _runRoot(
+            d,
+            _two(_scope(address(route), RouteTarget.onRoute.selector), _install(address(open), ""))
+        );
+        _runRoot(d, _one(_feeEntry()));
+
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("inner")), 1e6, FEE_TO);
+        // The outer batch uses the current nonce, the inner intent the next one.
+        u.nonce = d.d.getNonce(0) + 1;
+        u.signature = _sig(k, u);
+        route.arm(address(oc), abi.encodeWithSignature("execute(bytes)", abi.encode(u)));
+
+        ERC7821.Call memory c;
+        c.to = address(route);
+        c.data = abi.encodeCall(RouteTarget.onRoute, ());
+        _runAgent(_one(c));
+
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+    }
+
+    /// @dev Two hooked intents of one key in one orchestrator transaction, the first reverting
+    /// after `preCheck` took the lock; the lock does not leak into the second.
+    function testTwoHookedIntentsInOneTransaction() public {
+        _runRoot(d, _one(_install(address(rec), "")));
+        Orchestrator.Intent memory u1 =
+            _agentIntent(_one(_transferCall(address(usdc), FEE_TO, 2_000e6)), 0, address(0));
+        Orchestrator.Intent memory u2 =
+            _agentIntent(_one(_transferCall(address(usdc), FEE_TO, 1e6)), 0, address(0));
+        u2.nonce = u1.nonce + 1;
+        u2.signature = _sig(k, u2);
+        bytes[] memory both = new bytes[](2);
+        both[0] = abi.encode(u1);
+        both[1] = abi.encode(u2);
+
+        bytes4[] memory errs = oc.execute(both);
+
+        assertTrue(errs[0] != bytes4(0));
+        assertEq(errs[1], bytes4(0));
+        assertEq(usdc.balanceOf(FEE_TO), 1e6);
+    }
+
+    /// @dev A policy returning 4 KB, and one burning all gas. The agent's batch fails, the
+    /// passkey still acts, and the policy can be removed.
+    function testBrokenPolicyCannotBlockThePasskey() public {
+        _griefCase(new GriefPolicy(false), GuardedExecutor.PolicyForbidden.selector);
+        _griefCase(new GriefPolicy(true), bytes4(0));
+    }
+
+    function _griefCase(GriefPolicy bad, bytes4 err) internal {
+        _runRoot(d, _one(_install(address(bad), "")));
+        bytes memory data = _signedByAgent(_one(_target("a")), d.d.getNonce(0));
+        if (err == bytes4(0)) vm.expectRevert();
+        else vm.expectRevert(err);
+        d.d.execute{gas: 30_000_000}(_ERC7821_BATCH_EXECUTION_MODE, data);
+
+        uint256 before = usdc.balanceOf(address(0xb0b));
+        _runRoot(d, _one(_transferCall(address(usdc), address(0xb0b), 1)));
+        assertEq(usdc.balanceOf(address(0xb0b)), before + 1);
+        _runRoot(d, _one(_install(address(0), "")));
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+    }
+
+    // ─── The fee path ───────────────────────────────────────────────────
+
+    function testCheckPaySeesTheFee() public {
+        _runRoot(d, _two(_feeEntry(), _install(address(rec), "")));
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);
+
+        assertEq(oc.execute(abi.encode(u)), bytes4(0));
+
+        assertEq(
+            rec.payHash(), keccak256(abi.encode(k.keyHash, address(usdc), uint256(1e6), FEE_TO))
+        );
+        assertEq(usdc.balanceOf(FEE_TO), 1e6);
+        assertEq(d.d.spendInfos(k.keyHash)[0].currentSpent, 1e6);
+    }
+
+    function testCheckPayRevertRefusesTheFee() public {
+        _runRoot(d, _two(_feeEntry(), _install(address(rec), "")));
+        rec.refuse(false, false, true);
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);
+
+        assertEq(oc.execute(abi.encode(u)), RecordingPolicy.Refused.selector);
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+    }
+
+    /// @dev The policy's consent does not lift the account's bound: no entry, no fee; an entry
+    /// caps it.
+    function testFeeStillBoundedBySpendEntry() public {
+        _runRoot(d, _one(_install(address(open), "")));
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);
+        assertEq(oc.execute(abi.encode(u)), GuardedExecutor.NoSpendPermissions.selector);
+
+        _runRoot(d, _one(_feeEntry()));
+        u = _agentIntent(_one(_target("a")), FEE_CAP + 1, FEE_TO);
+        assertEq(oc.execute(abi.encode(u)), GuardedExecutor.ExceededSpendLimit.selector);
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+    }
+
+    function testNoPolicyFeeUnchanged() public {
+        _runRoot(d, _one(_feeEntry()));
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);
+        assertEq(oc.execute(abi.encode(u)), bytes4(0));
+        assertEq(usdc.balanceOf(FEE_TO), 1e6);
+    }
+
+    // ─── Upgrade from the deployed implementation ───────────────────────
+
+    /// @dev The upstream copy is the deployed implementation, byte for byte: with the salt and
+    /// orchestrator in `deploy/config.toml` it lands at the recorded `ithaca_account_deployed`.
+    function testUpstreamCopyIsTheDeployedImplementation() public pure {
+        address a = computeAddress(
+            type(UpstreamIthacaAccount).creationCode,
+            abi.encode(address(0x6A9Aa49c955BF766b44979A9e375Bd83e2a8f485)),
+            bytes32(0xdf08a9fa957a9ac004f84f3a8ab7318a7be55d59948f46497bd3717865295b61)
+        );
+        assertEq(a, 0xa172f2a1d80859aB66c67289b82C7b084dd4fFC8);
+    }
+
+    function _oldAccount() internal returns (DelegatedEOA memory old) {
+        address oldImpl = address(new UpstreamIthacaAccount(address(oc)));
+        address oldProxy = LibEIP7702.deployProxy(oldImpl, address(this));
+        (old.eoa, old.privateKey) = _randomUniqueSigner();
+        vm.etch(old.eoa, abi.encodePacked(hex"ef0100", oldProxy));
+        old.d = MockAccount(payable(old.eoa));
+    }
+
+    function _upgradeCall() internal view returns (ERC7821.Call memory c) {
+        c.data = abi.encodeWithSignature("upgradeProxyAccount(address)", accountImplementation);
+    }
+
+    function testUpgradeAndSetPolicyInOneBundle() public {
+        d = _oldAccount();
+        usdc.mint(d.eoa, 1_000e6);
+
+        ERC7821.Call[] memory grant = _grantCalls();
+        ERC7821.Call[] memory c = new ERC7821.Call[](grant.length + 2);
+        c[0] = _upgradeCall();
+        for (uint256 i; i < grant.length; ++i) {
+            c[i + 1] = grant[i];
+        }
+        c[grant.length + 1] = _install(address(rec), "");
+        _runRoot(d, c);
+
+        _runAgent(_one(_transferCall(address(usdc), FEE_TO, 1e6)));
+        assertTrue(rec.preHash() != bytes32(0));
+        rec.refuse(false, true, false);
+        _agentReverts(
+            _one(_transferCall(address(usdc), FEE_TO, 1e6)), _sel(RecordingPolicy.Refused.selector)
+        );
+    }
+
+    /// @dev The `policy` field is appended to the per-key struct at a hashed root. Every setter
+    /// of the deployed implementation runs on an old account, then the upgrade; the slot the new
+    /// code writes for `policy` is the struct's sixth word, which the old code never wrote, and
+    /// the old entries read back unchanged.
+    function testPolicySlotUnusedByDeployedImplementation() public {
+        d = _oldAccount();
+        usdc.mint(d.eoa, 1_000e6);
+        MockCallChecker checker = new MockCallChecker();
+
+        vm.record();
+        _runRoot(d, _grantCalls());
+        ERC7821.Call[] memory more = new ERC7821.Call[](3);
+        more[0] = _feeEntry();
+        more[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            k.keyHash,
+            address(0),
+            GuardedExecutor.SpendPeriod.Week,
+            1 ether
+        );
+        more[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setCallChecker.selector, k.keyHash, address(0xC0DE), address(checker)
+        );
+        _runRoot(d, more);
+        _runAgent(_one(_transferCall(address(usdc), FEE_TO, 1e6)));
+        (, bytes32[] memory oldWrites) = vm.accesses(d.eoa);
+
+        GuardedExecutor.SpendInfo[] memory infosBefore = d.d.spendInfos(k.keyHash);
+        _runRoot(d, _one(_upgradeCall()));
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+        assertEq(abi.encode(d.d.spendInfos(k.keyHash)), abi.encode(infosBefore));
+        assertEq(d.d.callCheckerInfos(k.keyHash).length, 1);
+        assertTrue(
+            d.d
+                .canExecute(
+                    k.keyHash,
+                    address(this),
+                    abi.encodeWithSelector(this.targetFunction.selector, "")
+                )
+        );
+
+        vm.record();
+        _runRoot(d, _one(_install(address(open), "")));
+        (, bytes32[] memory newWrites) = vm.accesses(d.eoa);
+
+        bytes32 policySlot;
+        uint256 found;
+        for (uint256 i; i < newWrites.length; ++i) {
+            if (vm.load(d.eoa, newWrites[i]) == bytes32(uint256(uint160(address(open))))) {
+                if (policySlot != newWrites[i]) ++found;
+                policySlot = newWrites[i];
+            }
+        }
+        assertEq(found, 1);
+        bytes32 base = bytes32(uint256(policySlot) - 5);
+        // Solady set roots: keccak(slot, seed) over 0x24 bytes. The old code wrote the roots of
+        // `canExecute` (word 0), `spends.tokens` (word 1) and `callCheckers` keys (word 3).
+        assertTrue(_has(oldWrites, _setRoot(base, 0, 0x18fb5864)));
+        assertTrue(_has(oldWrites, _setRoot(base, 1, 0x978aab92)));
+        assertTrue(_has(oldWrites, _setRoot(base, 3, 0x978aab92)));
+        assertFalse(_has(oldWrites, policySlot));
+    }
+
+    function _setRoot(bytes32 base, uint256 word, uint32 seed) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(bytes32(uint256(base) + word), seed));
+    }
+
+    function _has(bytes32[] memory slots, bytes32 s) internal pure returns (bool) {
+        for (uint256 i; i < slots.length; ++i) {
+            if (slots[i] == s) return true;
+        }
+        return false;
+    }
+}

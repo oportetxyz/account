@@ -19,6 +19,7 @@ import {FixedPointMathLib as Math} from "solady/utils/FixedPointMathLib.sol";
 import {LibEIP7702} from "solady/accounts/LibEIP7702.sol";
 import {LibERC7579} from "solady/accounts/LibERC7579.sol";
 import {GuardedExecutor} from "./GuardedExecutor.sol";
+import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
 import {LibNonce} from "./libraries/LibNonce.sol";
 import {TokenTransferLib} from "./libraries/TokenTransferLib.sol";
 import {LibTStack} from "./libraries/LibTStack.sol";
@@ -605,6 +606,8 @@ contract IthacaAccount is IIthacaAccount, EIP712, GuardedExecutor {
         bytes32 intentDigest,
         bytes calldata encodedIntent
     ) public virtual {
+        // A fee cannot be taken inside a hooked batch.
+        if (_policyLocked()) revert PolicyForbidden();
         Intent calldata intent;
         // Equivalent Solidity Code: (In the assembly intent is stored in calldata, instead of memory)
         // Intent memory intent = abi.decode(encodedIntent, (Intent));
@@ -657,6 +660,18 @@ contract IthacaAccount is IIthacaAccount, EIP712, GuardedExecutor {
         TokenTransferLib.safeTransfer(intent.paymentToken, intent.paymentRecipient, paymentAmount);
         // Increase spend.
         if (!(keyHash == bytes32(0) || _isSuperAdmin(keyHash))) {
+            // A hooked key's fee goes only where its policy allows; the entry still bounds it.
+            address policy = _getGuardedExecutorKeyStorage(keyHash).policy;
+            if (policy != address(0)) {
+                _callHook(
+                    policy,
+                    _POLICY_POSTCHECK_GAS,
+                    abi.encodeCall(
+                        IPolicyHook.checkPay,
+                        (keyHash, intent.paymentToken, paymentAmount, intent.paymentRecipient)
+                    )
+                );
+            }
             SpendStorage storage spends = _getGuardedExecutorKeyStorage(keyHash).spends;
             _incrementSpent(spends.spends[intent.paymentToken], intent.paymentToken, paymentAmount);
         }
