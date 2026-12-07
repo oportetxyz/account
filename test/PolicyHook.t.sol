@@ -150,6 +150,32 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         return abi.encodePacked(selector);
     }
 
+    // ─── Size and the delegated helper ──────────────────────────────────
+
+    /// The deploy scripts build with the default profile, as this test does; EIP-170 is 24,576.
+    function testAccountUnderSizeLimit() public {
+        uint256 n = address(new IthacaAccount(address(oc))).code.length;
+        emit log_named_uint("IthacaAccount runtime bytes", n);
+        assertLe(n, 24_576);
+    }
+
+    /// @dev The helper is the implementation's first CREATE.
+    function _policyHooks() internal view returns (address hooks) {
+        hooks = vm.computeCreateAddress(accountImplementation, 1);
+        assertGt(hooks.code.length, 0);
+    }
+
+    function testPlainKeyNeverReachesPolicyHooks() public {
+        vm.expectCall(_policyHooks(), "", 0);
+        _runAgent(_one(_target("x")));
+    }
+
+    function testHookedKeyReachesPolicyHooksTwice() public {
+        _runRoot(d, _one(_install(address(open), "")));
+        vm.expectCall(_policyHooks(), "", 2);
+        _runAgent(_one(_target("x")));
+    }
+
     // ─── Install, replace, remove ───────────────────────────────────────
 
     function testSetPolicyInstallsAndEmits() public {
