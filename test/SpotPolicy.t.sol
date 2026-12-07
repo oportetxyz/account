@@ -1704,7 +1704,7 @@ contract SpotPolicyTest is BaseTest {
 
         // The swap itself, then `postCheck` warm (as after a real swap) and cold.
         vm.prank(d.eoa);
-        usdc.transfer(address(router), 100e6);
+        assertTrue(usdc.transfer(address(router), 100e6));
         weth.mint(d.eoa, 0.03e18);
         vm.prank(d.eoa);
         policy.postCheck(k.keyHash, ctx);
@@ -1715,7 +1715,7 @@ contract SpotPolicyTest is BaseTest {
         bytes memory ctx2 = policy.preCheck(k.keyHash, address(oc), 0, c2);
         console2.log(label, "preCheck, warm", vm.lastCallGas().gasTotalUsed);
         vm.prank(d.eoa);
-        usdc.transfer(address(router), 1e6);
+        assertTrue(usdc.transfer(address(router), 1e6));
         weth.mint(d.eoa, 0.0003e18);
         vm.cool(address(policy));
         vm.cool(address(usdc));
