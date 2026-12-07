@@ -424,6 +424,76 @@ contract SpotPolicyTest is BaseTest {
         _agentReverts(c, _sel(SpotPolicy.BadShape.selector));
     }
 
+    /// @dev Each call of the three is pinned: its target, its value and its selector, and the
+    /// approval's spender. Any other shape is refused before anything runs.
+    function testMalformedBatchesRefused() public {
+        bytes memory bad = _sel(SpotPolicy.BadShape.selector);
+        ERC7821.Call[] memory c;
+
+        c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        c[0].to = address(router);
+        _agentReverts(c, bad);
+
+        c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        c[1].data = abi.encodeWithSelector(0x095ea7b3, ATTACKER, 100e6);
+        _agentReverts(c, bad);
+
+        c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        c[1].data = abi.encodeWithSelector(0xa9059cbb, address(router), 100e6);
+        _agentReverts(c, bad);
+
+        c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        c[2].to = address(weth);
+        _agentReverts(c, bad);
+
+        ERC7821.Call[] memory four = new ERC7821.Call[](4);
+        c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        for (uint256 i; i < 3; ++i) {
+            four[i] = c[i];
+        }
+        four[3] = c[1];
+        _agentReverts(four, bad);
+        assertEq(_spent(), 0);
+    }
+
+    /// @dev A standing allowance the account gave elsewhere cannot be drained inside a swap:
+    /// whatever leaves the account beyond the amount in reverts the batch.
+    function testStandingAllowanceDrainRefused() public {
+        RouteTarget drain = new RouteTarget();
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, address(drain), 1_000e6)
+                )
+            )
+        );
+        drain.arm(
+            address(usdc), abi.encodeWithSelector(0x23b872dd, d.eoa, ATTACKER, uint256(1_000e6))
+        );
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.target = address(drain);
+        _swapReverts(a, _sel(SpotPolicy.SpentTooMuch.selector));
+        assertEq(usdc.balanceOf(ATTACKER), 0);
+    }
+
+    /// @dev The account's root may end the grant by calling the policy directly; the key's
+    /// hook then refuses every batch until the policy is installed again.
+    function testUninstalledGrantRefused() public {
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(policy), 0, abi.encodeCall(SpotPolicy.onUninstall, (k.keyHash))
+                )
+            )
+        );
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.NotConfigured.selector)
+        );
+    }
+
     // ─── Limit per period ───────────────────────────────────────────────
 
     function testDailyLimitHoldsAndResets() public {
