@@ -40,6 +40,26 @@ contract BrokenReadToken is MockPaymentToken {
     }
 }
 
+/// @dev Holds tokens owed to an account; anyone may trigger the payout (an airdrop, rewards).
+contract ClaimFor {
+    MockPaymentToken public token;
+    mapping(address => uint256) public owed;
+
+    constructor(MockPaymentToken t) {
+        token = t;
+    }
+
+    function setOwed(address a, uint256 n) external {
+        owed[a] = n;
+    }
+
+    function claimFor(address a) external {
+        uint256 n = owed[a];
+        owed[a] = 0;
+        token.transfer(a, n);
+    }
+}
+
 /// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
 /// seeding, revoke and the fee path. Each attack test was first shown working against the
 /// unguarded design; here it stays as a refusal test.
@@ -278,6 +298,29 @@ contract SpotPolicyTest is BaseTest {
     }
 
     function _swapCalls(SwapArgs memory a) internal view returns (ERC7821.Call[] memory c) {
+        return _swapCallsAttesting(a, _route(a));
+    }
+
+    /// @dev The router call `a` makes, as the third call of the batch.
+    function _route(SwapArgs memory a) internal view returns (bytes memory) {
+        return abi.encodeCall(
+            MockRouter.exec,
+            (
+                address(0x1),
+                a.tokenIn,
+                a.amountIn,
+                a.target,
+                abi.encode(a.tokenOut, a.payTo, a.payOut, a.payTo2, a.payOut2)
+            )
+        );
+    }
+
+    /// @dev The batch for `a`, with an attestation over `attestedRoute` as the router call.
+    function _swapCallsAttesting(SwapArgs memory a, bytes memory attestedRoute)
+        internal
+        view
+        returns (ERC7821.Call[] memory c)
+    {
         bytes32 digest = policy.attestationDigest(
             d.eoa,
             k.keyHash,
@@ -286,7 +329,8 @@ contract SpotPolicyTest is BaseTest {
             a.tokenOut,
             a.attestedMin,
             a.expiry,
-            policy.sequence(d.eoa, k.keyHash)
+            policy.sequence(d.eoa, k.keyHash),
+            keccak256(attestedRoute)
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(a.signerKey, ECDSA.toEthSignedMessageHash(digest));
         c = new ERC7821.Call[](3);
@@ -298,16 +342,7 @@ contract SpotPolicyTest is BaseTest {
         c[1].to = a.tokenIn;
         c[1].data = abi.encodeWithSelector(0x095ea7b3, address(router), a.amountIn);
         c[2].to = address(router);
-        c[2].data = abi.encodeCall(
-            MockRouter.exec,
-            (
-                address(0x1),
-                a.tokenIn,
-                a.amountIn,
-                a.target,
-                abi.encode(a.tokenOut, a.payTo, a.payOut, a.payTo2, a.payOut2)
-            )
-        );
+        c[2].data = _route(a);
     }
 
     function _swap(SwapArgs memory a) internal {
@@ -2520,5 +2555,101 @@ contract SpotPolicyTest is BaseTest {
                 abi.encodeWithSelector(SpotPolicy.BalanceUnread.selector, address(t))
             );
         }
+    }
+
+    // ─── The attestation binds the route ───────────────────────────────
+
+    // Audit round 2, SpotPolicy (A4 lane). The attestation binds the exact router call the
+    // attester quoted, so tokens owed to the user and paid in during the batch cannot pass as the
+    // swap's output, nor hide spend from the limit, under a route the attester did not sign.
+
+    function _trigger(ClaimFor dist) internal returns (RouteTarget trigger) {
+        trigger = new RouteTarget();
+        trigger.arm(address(dist), abi.encodeCall(ClaimFor.claimFor, (d.eoa)));
+    }
+
+    /// @dev Was `testA4_ClaimableTokensPassAsSwapOutput`: an honest quote for 100 USDC to at
+    /// least 0.0297 WETH, the route then changed to send the output to the agent and trigger a
+    /// payout owed to the user. Refused: the attester signed the honest route only.
+    function testClaimableTokensCannotPassAsSwapOutput() public {
+        ClaimFor dist = new ClaimFor(weth);
+        weth.mint(address(dist), 0.03e18);
+        dist.setOwed(d.eoa, 0.03e18);
+
+        SwapArgs memory honest = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        SwapArgs memory sent = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        sent.expiry = honest.expiry;
+        sent.payTo = ATTACKER;
+        sent.target = address(_trigger(dist));
+        _agentReverts(
+            _swapCallsAttesting(sent, _route(honest)), _sel(SpotPolicy.BadAttestation.selector)
+        );
+        assertEq(dist.owed(d.eoa), 0.03e18);
+        assertEq(weth.balanceOf(ATTACKER), 0);
+        assertEq(usdc.balanceOf(d.eoa), 10_000e6);
+
+        // The honest route itself lands.
+        _swap(honest);
+        assertEq(weth.balanceOf(d.eoa), 10e18 + 0.03e18);
+    }
+
+    /// @dev Was `testA4_OwedUsdcHidesSpendFromTheLimit`: 1,000 USDC out on a 250 limit while a
+    /// 750 USDC payout owed to the user lands in the same batch. Refused at the attestation.
+    function testOwedUsdcCannotHideSpendFromTheLimit() public {
+        ClaimFor dist = new ClaimFor(usdc);
+        usdc.mint(address(dist), 750e6);
+        dist.setOwed(d.eoa, 750e6);
+
+        LiarToken junk = new LiarToken();
+        SwapArgs memory honest = _fair(address(usdc), 1_000e6, address(junk), 1e18);
+        SwapArgs memory sent = _fair(address(usdc), 1_000e6, address(junk), 1e18);
+        sent.expiry = honest.expiry;
+        sent.target = address(_trigger(dist));
+        _agentReverts(
+            _swapCallsAttesting(sent, _route(honest)), _sel(SpotPolicy.BadAttestation.selector)
+        );
+        assertEq(usdc.balanceOf(address(router)), 0);
+        assertEq(_spent(), 0);
+        assertEq(dist.owed(d.eoa), 750e6);
+    }
+
+    /// @dev Any change to the router call's bytes after the quote is refused.
+    function testFuzzRouteChangeRefused(uint256 at, uint8 flip) public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        bytes memory quoted = _route(a);
+        ERC7821.Call[] memory c = _swapCallsAttesting(a, quoted);
+        at = _bound(at, 0, c[2].data.length - 1);
+        flip = uint8(_bound(flip, 1, 255));
+        c[2].data[at] = bytes1(uint8(c[2].data[at]) ^ flip);
+        // A change the shape check sees first may fail there; either way the batch is refused.
+        bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+        vm.expectRevert();
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        assertEq(_spent(), 0);
+    }
+
+    /// @dev The digest's fields, in order, as the server's attester must hash them.
+    function testAttestationDigestLayout() public view {
+        bytes32 route = keccak256("route");
+        assertEq(
+            policy.attestationDigest(
+                d.eoa, k.keyHash, address(usdc), 1, address(weth), 2, 3, 4, route
+            ),
+            keccak256(
+                abi.encode(
+                    block.chainid,
+                    address(policy),
+                    d.eoa,
+                    k.keyHash,
+                    address(usdc),
+                    uint256(1),
+                    address(weth),
+                    uint256(2),
+                    uint256(3),
+                    uint256(4),
+                    route
+                )
+            )
+        );
     }
 }

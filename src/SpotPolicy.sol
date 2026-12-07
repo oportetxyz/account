@@ -217,6 +217,9 @@ contract SpotPolicy is IPolicyHook {
     function declare(address, uint256, uint256, bytes calldata) external pure {}
 
     /// @dev Returns the digest the attester signs, as an Ethereum signed message, for one swap.
+    /// `route` is `keccak256` of the router call's data (the batch's third call), so the
+    /// attestation holds only for the exact route the attester quoted: tokens owed to the
+    /// account and paid in by another route cannot pass as the swap's output.
     function attestationDigest(
         address account,
         bytes32 keyHash,
@@ -225,7 +228,8 @@ contract SpotPolicy is IPolicyHook {
         address tokenOut,
         uint256 minOut,
         uint256 expiry,
-        uint256 seq
+        uint256 seq,
+        bytes32 route
     ) public view returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -238,7 +242,8 @@ contract SpotPolicy is IPolicyHook {
                 tokenOut,
                 minOut,
                 expiry,
-                seq
+                seq,
+                route
             )
         );
     }
@@ -261,7 +266,7 @@ contract SpotPolicy is IPolicyHook {
         (s.tokenIn, s.amountIn) = _approved(calls[1]);
         _checkExec(calls[2], s);
         _checkTokens(keyHash, st, s);
-        _checkAttestation(keyHash, st.sequence, s);
+        _checkAttestation(keyHash, st.sequence, s, keccak256(calls[2].data));
         if (s.claim.length != 0) _claim(keyHash, st.epoch, s);
         states[msg.sender][keyHash].sequence = st.sequence + 1;
         _tstore(_hookSlot(keyHash), 1);
@@ -489,10 +494,13 @@ contract SpotPolicy is IPolicyHook {
         if (!IthacaAccount(payable(msg.sender)).getKey(k).isSuperAdmin) revert NotAdmin();
     }
 
-    function _checkAttestation(bytes32 keyHash, uint256 seq, Swap memory s) internal view {
+    function _checkAttestation(bytes32 keyHash, uint256 seq, Swap memory s, bytes32 route)
+        internal
+        view
+    {
         if (block.timestamp > s.expiry) revert AttestationExpired();
         bytes32 digest = attestationDigest(
-            msg.sender, keyHash, s.tokenIn, s.amountIn, s.tokenOut, s.minOut, s.expiry, seq
+            msg.sender, keyHash, s.tokenIn, s.amountIn, s.tokenOut, s.minOut, s.expiry, seq, route
         );
         address signer = ECDSA.tryRecover(ECDSA.toEthSignedMessageHash(digest), s.signature);
         if (signer == address(0) || signer != ATTESTER) revert BadAttestation();
