@@ -19,6 +19,8 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// slot; list rows are keyed by the install epoch, so a re-grant starts from empty rows. Rows are
 /// written only by `onInstall`, which needs an admin key in the account's context.
 /// Immutable, no owner.
+/// @dev A token that is both an ERC-20 and an ERC-721 (ERC-404 style) answers like an ERC-20 and
+/// is not detected here; keeping it out is a listing matter (the blacklist and the attester).
 contract SpotPolicy is IPolicyHook {
     enum Period {
         Day,
@@ -90,6 +92,10 @@ contract SpotPolicy is IPolicyHook {
     error BadClaim(address token);
     error AlreadyClaimed(address token);
     error NotRevoker();
+    /// @dev The token does not answer `allowance` like an ERC-20.
+    error NotERC20(address token);
+    /// @dev The router still holds an allowance of the token sold after the account's reset.
+    error AllowanceLeft(address token);
 
     /// @dev Emitted when the revoker stops this deployment.
     event Revoked();
@@ -280,8 +286,16 @@ contract SpotPolicy is IPolicyHook {
         // The destination lock: the account itself must hold the output.
         if (outAfter < outBefore + minOut) revert BelowMinOut();
 
-        if (tokenIn == USDC) _settle(keyHash, tokenOut, true, outAfter - outBefore, paid);
-        else _settle(keyHash, tokenIn, false, paid, outAfter - outBefore);
+        if (tokenIn == USDC) {
+            _settle(keyHash, tokenOut, true, outAfter - outBefore, paid);
+            return;
+        }
+        // Runs after the account's approval reset, so it checks the reset's result: on an
+        // ERC-721 that reset approves token id 0 to the router.
+        (bool ok, uint256 left) = _routerAllowance(tokenIn);
+        if (!ok) revert NotERC20(tokenIn);
+        if (left != 0) revert AllowanceLeft(tokenIn);
+        _settle(keyHash, tokenIn, false, paid, outAfter - outBefore);
     }
 
     function _settle(bytes32 keyHash, address token, bool isBuy, uint256 units, uint256 usdc)
@@ -399,6 +413,20 @@ contract SpotPolicy is IPolicyHook {
         }
         // An ERC-721 shares `approve` and `transferFrom` with ERC-20, so it fits the swap shape.
         if (_isERC721(other)) revert TokenNotAllowed(other);
+        // A buy must not put an ERC-721 without ERC-165 in the book. Probed here, where the
+        // ERC-165 call above has already warmed the token.
+        if (s.tokenIn == USDC) {
+            (bool ok,) = _routerAllowance(other);
+            if (!ok) revert NotERC20(other);
+        }
+    }
+
+    /// @dev `token.allowance(account, ROUTER)`; `ok` only if the call returns exactly 32 bytes.
+    function _routerAllowance(address token) internal view returns (bool ok, uint256 amount) {
+        bytes memory r;
+        (ok, r) = token.staticcall(abi.encodeWithSelector(0xdd62ed3e, msg.sender, ROUTER));
+        ok = ok && r.length == 32;
+        if (ok) amount = abi.decode(r, (uint256));
     }
 
     function _isERC721(address token) internal view returns (bool) {

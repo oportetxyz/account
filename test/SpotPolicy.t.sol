@@ -15,7 +15,9 @@ import {
     MockNFT,
     LiarToken,
     MockVault,
-    MockNFTNo165
+    MockNFTNo165,
+    MockHybrid404,
+    StickyAllowanceToken
 } from "./utils/mocks/MockSpotTokens.sol";
 
 /// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
@@ -1256,15 +1258,12 @@ contract SpotPolicyTest is BaseTest {
         a.attestedMin = 1;
     }
 
-    /// @dev The router is left approved for id 0 and can take it; nobody else can.
-    function _idZeroLeftToRouter() internal {
-        assertEq(bare.getApproved(0), address(router));
-        vm.prank(ATTACKER);
-        vm.expectRevert();
-        bare.transferFrom(d.eoa, ATTACKER, 0);
-        vm.prank(address(router));
-        bare.transferFrom(d.eoa, ATTACKER, 0);
-        assertEq(bare.ownerOf(0), ATTACKER);
+    /// @dev The refusals below leave the token where it was and approved to nobody.
+    function _bareUntouched() internal view {
+        assertEq(bare.ownerOf(0), d.eoa);
+        assertEq(bare.ownerOf(7), d.eoa);
+        assertEq(bare.getApproved(0), address(0));
+        assertEq(bare.getApproved(7), address(0));
     }
 
     /// @dev Outside the grant's list the token is refused in either mode.
@@ -1290,61 +1289,103 @@ contract SpotPolicyTest is BaseTest {
         _swapReverts(_bareBuy(9), refused);
     }
 
-    /// @dev A buy approves only USDC, so no reset touches the NFT. It goes through and books
-    /// one unit at the USDC paid, in either list mode.
-    function testBareNftBuy() public {
+    /// @dev A buy would put the token in the book; it does not answer `allowance`, so
+    /// `preCheck` refuses it in either list mode.
+    function testBareNftBuyRefused() public {
         _bareNft();
+        bytes memory refused = abi.encodeWithSelector(SpotPolicy.NotERC20.selector, address(bare));
         for (uint256 m; m < 2; ++m) {
             _grantBare(m == 0, false);
-            _swap(_bareBuy(9 + m));
-            (, uint128 units, uint64 cost) = _row(address(bare));
-            assertEq(units, 1);
-            assertEq(cost, 100e6);
-            assertEq(bare.getApproved(0), address(0));
-            assertEq(usdc.allowance(d.eoa, address(router)), 0);
+            _swapReverts(_bareBuy(9), refused);
+            (bool seen,,) = _row(address(bare));
+            assertFalse(seen);
         }
+        _bareUntouched();
     }
 
-    /// @dev Not in the book: the sell moves one unit the row does not hold, refused in
-    /// `postCheck`, which undoes the batch and the reset. Id 0 itself is a zero approve.
-    function testBareNftSellNotHandedOver() public {
+    /// @dev Not in the book: refused in `postCheck` by the allowance check, ahead of the book
+    /// (`NotInBook`), which undoes the batch and the reset. Id 0 itself is a zero approve.
+    function testBareNftSellNotHandedOverRefused() public {
         _bareNft();
         for (uint256 m; m < 2; ++m) {
             _grantBare(m == 0, false);
             _swapReverts(
-                _bareSell(7), abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(bare))
+                _bareSell(7), abi.encodeWithSelector(SpotPolicy.NotERC20.selector, address(bare))
             );
             _swapReverts(_bareSell(0), _sel(GuardedExecutor.ZeroApproval.selector));
-            assertEq(bare.ownerOf(7), d.eoa);
-            assertEq(bare.getApproved(0), address(0));
         }
+        _bareUntouched();
     }
 
-    /// @dev Handed over in the book (two units): selling id 7 goes through, since the balance
-    /// moves by one unit, within `amountIn` (7) and within the row. The account's reset then
-    /// calls `approve(router, 0)`, which approves id 0, and the approval stands.
-    function testBareNftSellHandedOverLeavesIdZero() public {
+    /// @dev Handed over in the book (two units): the balance moves by one, within `amountIn`
+    /// (7) and within the row, but `postCheck` runs after the reset approved id 0 to the router
+    /// and refuses the sell, undoing the batch, the reset and the claim.
+    function testBareNftSellHandedOverRefused() public {
+        _bareNft();
         for (uint256 m; m < 2; ++m) {
-            _bareNft();
             _grantBare(m == 0, true);
             _swapReverts(_bareSell(0), _sel(GuardedExecutor.ZeroApproval.selector));
-            _swap(_bareSell(7));
-            assertEq(bare.ownerOf(7), address(router));
-            (, uint128 units,) = _row(address(bare));
-            assertEq(units, 1);
-            _idZeroLeftToRouter();
+            _swapReverts(
+                _bareSell(7), abi.encodeWithSelector(SpotPolicy.NotERC20.selector, address(bare))
+            );
+            assertFalse(_claimed(address(bare)));
         }
+        _bareUntouched();
     }
 
-    /// @dev Bought into the book (one unit), then sold: the same id 0 approval stands.
-    function testBareNftBoughtThenSoldLeavesIdZero() public {
+    /// @dev Without a buy into the book there is no unit to sell: both are refused.
+    function testBareNftCannotBeBoughtThenSold() public {
+        _bareNft();
         for (uint256 m; m < 2; ++m) {
-            _bareNft();
             _grantBare(m == 0, false);
-            _swap(_bareBuy(9));
-            _swap(_bareSell(7));
-            _idZeroLeftToRouter();
+            _swapReverts(
+                _bareBuy(9), abi.encodeWithSelector(SpotPolicy.NotERC20.selector, address(bare))
+            );
+            _swapReverts(
+                _bareSell(7), abi.encodeWithSelector(SpotPolicy.NotERC20.selector, address(bare))
+            );
         }
+        _bareUntouched();
+    }
+
+    /// @dev What still gets through: an ERC-404 style hybrid with 0 decimals and ids from 0,
+    /// handed over in the book. `approve(router, 7)` names a held id, so it is an NFT approval;
+    /// the router moves id 7 (one unit), and the reset's `approve(router, 0)` approves id 0.
+    /// `allowance` reports only the ERC-20 side, which is 0, so the sell passes and the router
+    /// can take id 0. Keeping such a token out is the blacklist's and the attester's job.
+    function testHybrid404StillLeavesIdZero() public {
+        MockHybrid404 h = new MockHybrid404();
+        h.mintId(d.eoa, 0);
+        h.mintId(d.eoa, 7);
+        seeds.push(SpotPolicy.Holding(address(h), 2, 100e6));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+            )
+        );
+        _swap(_fair(address(h), 7, address(usdc), 100e6));
+        assertEq(h.ownerOf(7), address(router));
+        assertEq(h.getApproved(0), address(router));
+        assertEq(h.allowance(d.eoa, address(router)), 0);
+        vm.prank(address(router));
+        assertTrue(h.transferFrom(d.eoa, ATTACKER, 0));
+        assertEq(h.ownerOf(0), ATTACKER);
+    }
+
+    /// @dev A token whose reset does not clear: the router pulls 1 short of the approval, the
+    /// reset's zero approve is ignored, and `postCheck` refuses the allowance left behind.
+    function testAllowanceLeftAfterResetRefused() public {
+        StickyAllowanceToken t = new StickyAllowanceToken();
+        _swap(_fair(address(usdc), 100e6, address(t), 10e18));
+        router.setShort(1);
+        _swapReverts(
+            _fair(address(t), 5e18, address(usdc), 50e6),
+            abi.encodeWithSelector(SpotPolicy.AllowanceLeft.selector, address(t))
+        );
+        router.setShort(0);
+        _swap(_fair(address(t), 5e18, address(usdc), 50e6));
+        assertEq(t.allowance(d.eoa, address(router)), 0);
     }
 
     /// @dev If the account does not hold id 0, the reset's `approve(router, 0)` reverts in the
@@ -2129,6 +2170,26 @@ contract SpotPolicyTest is BaseTest {
         vm.prank(d.eoa);
         policy.postCheck(k.keyHash, ctx2);
         console2.log(label, "postCheck, cold", vm.lastCallGas().gasTotalUsed);
+
+        // A sell of the handed-over WETH: its claim rides on the first one. Cold both sides.
+        ERC7821.Call[] memory c3 = _swapCalls(_fair(address(weth), 0.003e18, address(usdc), 10e6));
+        vm.cool(address(policy));
+        vm.cool(address(usdc));
+        vm.cool(address(weth));
+        if (implementation != address(0)) vm.cool(implementation);
+        vm.prank(d.eoa);
+        bytes memory ctx3 = policy.preCheck(k.keyHash, address(oc), 0, c3);
+        console2.log(label, "sell preCheck, cold", vm.lastCallGas().gasTotalUsed);
+        vm.prank(d.eoa);
+        assertTrue(weth.transfer(address(router), 0.003e18));
+        usdc.mint(d.eoa, 10e6);
+        vm.cool(address(policy));
+        vm.cool(address(usdc));
+        vm.cool(address(weth));
+        if (implementation != address(0)) vm.cool(implementation);
+        vm.prank(d.eoa);
+        policy.postCheck(k.keyHash, ctx3);
+        console2.log(label, "sell postCheck, cold", vm.lastCallGas().gasTotalUsed);
     }
 
     /// @dev bytes of the signed execution data with and without `declare`.
