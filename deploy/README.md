@@ -142,6 +142,23 @@ IthacaAccount requires Orchestrator;
 AccountProxy requires IthacaAccount;
 SimpleFunder requires Orchestrator.
 
+## Size Check (must pass before any deploy)
+
+`IthacaAccount` must stay under the EIP-170 runtime limit of 24,576 bytes, which every chain we
+deploy to enforces. The tests deploy with the limit lifted, so an oversized account passes the
+suite and fails only on chain. The deploy scripts build with the default profile, so check that
+profile, and the via-ir build that CI's benchmark uses:
+
+```bash
+forge build --sizes src/IthacaAccount.sol
+forge build --via-ir --sizes src/IthacaAccount.sol
+```
+
+Both must exit 0. `testAccountUnderSizeLimit` in `test/PolicyHook.t.sol` fails the suite when
+the default build crosses the limit. The account's calls to key policies live in
+`PolicyHooks`, which the account deploys in its constructor and reaches only by delegatecall,
+only for a key that has a policy.
+
 ## Quick Start - Complete Workflow
 
 Standard deployment process in order:
