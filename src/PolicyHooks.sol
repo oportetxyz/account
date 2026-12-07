@@ -10,6 +10,11 @@ import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
 /// @dev Transient lock held from before `preCheck` to after `postCheck`, and around install.
 uint256 constant _POLICY_LOCK_SLOT = uint256(keccak256("ithaca.policy.lock"));
 
+/// @dev The account's view of a key's signature checkers, read back while running delegated.
+interface IAccountCheckers {
+    function approvedSignatureCheckers(bytes32 keyHash) external view returns (address[] memory);
+}
+
 /// @title PolicyHooks
 /// @notice The account's calls to a key's policy, kept out of the account's runtime code so it
 /// stays under the EIP-170 size limit. Deployed by the account's constructor and reached only by
@@ -44,8 +49,13 @@ contract PolicyHooks {
     /// @dev Uninstalls the old policy and installs `policy` for `keyHash`. The account forwards
     /// its own `setPolicy` calldata with the old policy appended as the last word. The old
     /// policy's `onUninstall` is called with capped gas and may fail, so a broken policy can
-    /// always be removed.
+    /// always be replaced. Refused for a key with an approved signature checker: the checker
+    /// validates the key's signatures in `isValidSignature`, which no policy sees. Read from the
+    /// account itself, so called directly, not delegated, this reverts.
     function install(bytes32 keyHash, address policy, bytes calldata initData) external payable {
+        if (IAccountCheckers(address(this)).approvedSignatureCheckers(keyHash).length != 0) {
+            revert PolicyForbidden();
+        }
         address old =
             address(uint160(uint256(LibBytes.loadCalldata(msg.data, msg.data.length - 0x20))));
         _setPolicyLock(true);

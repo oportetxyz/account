@@ -389,7 +389,8 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
             )
         );
 
-        // `install` with the account's current policy appended as `old`.
+        // `install` with the account's current policy appended as `old`: it reads the key's
+        // checkers from `address(this)`, which called directly is the helper, so it reverts.
         vm.recordLogs();
         (bool ok,) = h.call(
             abi.encodePacked(
@@ -397,13 +398,10 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
                 uint256(uint160(address(rec)))
             )
         );
-        assertTrue(ok);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 1);
-        assertEq(logs[0].emitter, h);
+        assertFalse(ok);
+        assertEq(vm.getRecordedLogs().length, 0);
         assertEq(d.d.policyOf(k.keyHash), address(rec));
-        // The helper did call the policy's uninstall, as itself: policies key state by caller.
-        assertEq(rec.uninstalls(), 1);
+        assertEq(rec.uninstalls(), 0);
 
         // The helper's own lock is held from here to `afterBatch`; the account's is not.
         PolicyHooks(h).beforeBatch(k.keyHash, address(rec), c);
@@ -748,5 +746,32 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         LenientApproveToken t = new LenientApproveToken();
         _runRoot(d, _two(_scope(address(t), bytes4(0x095ea7b3)), _install(address(open), "")));
         _shortApproveReverts(t);
+    }
+
+    // ─── Signature checkers ─────────────────────────────────────────────
+
+    function _checkerApproval(bool approved) internal view returns (ERC7821.Call memory c) {
+        c.data = abi.encodeWithSelector(
+            IthacaAccount.setSignatureCheckerApproval.selector, k.keyHash, address(0xC4EC), approved
+        );
+    }
+
+    /// @dev An approved checker validates the hooked key's signatures in `isValidSignature`,
+    /// which no policy sees. So a hooked key gets no checker, and a key with one gets no policy.
+    function testCheckerApprovalRefusedOnHookedKey() public {
+        _runRoot(d, _one(_install(address(open), "")));
+        _rootReverts(_one(_checkerApproval(true)), GuardedExecutor.PolicyForbidden.selector);
+        assertEq(d.d.approvedSignatureCheckers(k.keyHash).length, 0);
+        // Any change is refused: a hooked key never holds one, so none is left to take away.
+        _rootReverts(_one(_checkerApproval(false)), GuardedExecutor.PolicyForbidden.selector);
+    }
+
+    function testSetPolicyRefusedOnKeyWithChecker() public {
+        _runRoot(d, _one(_checkerApproval(true)));
+        _rootReverts(_one(_install(address(open), "")), GuardedExecutor.PolicyForbidden.selector);
+        assertEq(d.d.policyOf(k.keyHash), address(0));
+
+        _runRoot(d, _two(_checkerApproval(false), _install(address(open), "")));
+        assertEq(d.d.policyOf(k.keyHash), address(open));
     }
 }

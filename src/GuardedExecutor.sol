@@ -105,7 +105,8 @@ abstract contract GuardedExecutor is ERC7821 {
     /// @dev Super admin keys can spend anything.
     error SuperAdminCanSpendAnything();
 
-    /// @dev A hooked key called the account, or a batch ran while a hook was running.
+    /// @dev A hooked key called the account, a batch ran while a hook was running, or a key
+    /// would hold both a policy and an approved signature checker.
     error PolicyForbidden();
 
     /// @dev A key that is not a super admin called `approve` with a zero amount, or with call

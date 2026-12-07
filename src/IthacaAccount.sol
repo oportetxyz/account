@@ -310,13 +310,16 @@ contract IthacaAccount is IIthacaAccount, EIP712, GuardedExecutor {
     }
 
     /// @dev Sets whether `checker` can use `isValidSignature` to successfully validate
-    /// a signature for a given key hash.
+    /// a signature for a given key hash. Refused for a key with a policy.
     function setSignatureCheckerApproval(bytes32 keyHash, address checker, bool isApproved)
         public
         virtual
         onlyThis
     {
         if (_getAccountStorage().keyStorage[keyHash].isEmpty()) revert KeyDoesNotExist();
+        // A checker validates signatures in `isValidSignature`, which no policy sees, so a hooked
+        // key gets none. `setPolicy` refuses a key that has one, so none is ever left to remove.
+        if (policyOf(keyHash) != address(0)) revert PolicyForbidden();
         _getKeyExtraStorage(keyHash).checkers.update(checker, isApproved, _CAP);
         emit SignatureCheckerApprovalSet(keyHash, checker, isApproved);
     }
@@ -574,8 +577,9 @@ contract IthacaAccount is IIthacaAccount, EIP712, GuardedExecutor {
         // `keccak256(abi.encode(key.keyType, keccak256(key.publicKey)))`.
         keyHash = hash(key);
         AccountStorage storage $ = _getAccountStorage();
-        $.keyStorage[keyHash]
-        .set(abi.encodePacked(key.publicKey, key.expiry, key.keyType, key.isSuperAdmin));
+        $.keyStorage[keyHash].set(
+            abi.encodePacked(key.publicKey, key.expiry, key.keyType, key.isSuperAdmin)
+        );
         $.keyHashes.add(keyHash);
     }
 
