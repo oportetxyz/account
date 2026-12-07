@@ -41,7 +41,7 @@ contract DeploySpotPolicy is Script, Config, SafeSingletonDeployer {
         address router = config.get(chainId, "spot_router").toAddress();
         address attester = config.get(chainId, "spot_attester").toAddress();
         address revoker = config.get(chainId, "spot_revoker").toAddress();
-        bytes memory args = abi.encode(usdc, router, attester, revoker);
+        bytes memory args = constructorArgs(usdc, router, attester, revoker);
         bytes32 salt = config.get(chainId, "salt").toBytes32();
         policy = computeAddress(type(SpotPolicy).creationCode, args, salt);
         console.log("SpotPolicy address:", policy);
@@ -58,6 +58,15 @@ contract DeploySpotPolicy is Script, Config, SafeSingletonDeployer {
             "SpotPolicy deployed at an unexpected address"
         );
         console.log("SpotPolicy deployed");
+    }
+
+    /// @dev The constructor's arguments, in its order.
+    function constructorArgs(address usdc, address router, address attester, address revoker)
+        public
+        pure
+        returns (bytes memory)
+    {
+        return abi.encode(usdc, router, attester, revoker);
     }
 
     /// @dev Refuses args a deployment could never be fixed from, since nothing in it changes:
