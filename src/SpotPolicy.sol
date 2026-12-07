@@ -96,6 +96,8 @@ contract SpotPolicy is IPolicyHook {
     error NotERC20(address token);
     /// @dev The router still holds an allowance of the token sold after the account's reset.
     error AllowanceLeft(address token);
+    /// @dev A hook called outside the account's hooked batch for the key.
+    error NotHooked();
 
     /// @dev Emitted when the revoker stops this deployment.
     event Revoked();
@@ -105,6 +107,9 @@ contract SpotPolicy is IPolicyHook {
         bytes4(keccak256("exec(address,address,uint256,address,bytes)"));
 
     bytes4 internal constant _ERC721_INTERFACE = 0x80ac58cd;
+
+    /// @dev Transient marker from `preCheck` to `postCheck`, per account and key.
+    uint256 internal constant _HOOK_SEED = uint256(keccak256("SpotPolicy.hook"));
 
     address public immutable USDC;
     address public immutable ROUTER;
@@ -245,6 +250,7 @@ contract SpotPolicy is IPolicyHook {
         returns (bytes memory)
     {
         if (revoked) revert PolicyRevoked();
+        _requireHooked(keyHash);
         State memory st = states[msg.sender][keyHash];
         if (!st.installed) revert NotConfigured();
         if (calls.length != 3) revert BadShape();
@@ -256,6 +262,7 @@ contract SpotPolicy is IPolicyHook {
         _checkAttestation(keyHash, st.sequence, s);
         if (s.claim.length != 0) _claim(keyHash, st.epoch, s);
         states[msg.sender][keyHash].sequence = st.sequence + 1;
+        _tstore(_hookSlot(keyHash), 1);
 
         return abi.encode(
             s.tokenIn,
@@ -270,6 +277,10 @@ contract SpotPolicy is IPolicyHook {
     /// @dev Measures the swap on the account's balances: at most `amountIn` paid, at least
     /// `minOut` received by the account itself. Moves the book and counts the limit.
     function postCheck(bytes32 keyHash, bytes calldata context) external {
+        // Only after this key's `preCheck` in the same batch, so no other caller forges a context.
+        uint256 slot = _hookSlot(keyHash);
+        if (_tload(slot) == 0) revert NotHooked();
+        _tstore(slot, 0);
         (
             address tokenIn,
             uint256 amountIn,
@@ -433,6 +444,32 @@ contract SpotPolicy is IPolicyHook {
         (bool ok, bytes memory r) =
             token.staticcall{gas: 30_000}(abi.encodeWithSelector(0x01ffc9a7, _ERC721_INTERFACE));
         return ok && r.length >= 32 && abi.decode(r, (uint256)) == 1;
+    }
+
+    /// @dev The account must be running `keyHash`'s own batch with this policy as its hook. Another
+    /// key's batch, the EOA's, or the same key after a revoke or a replacement is refused. The
+    /// key's own batch cannot call this policy directly: `preCheck` fixes its shape.
+    function _requireHooked(bytes32 keyHash) internal view {
+        IthacaAccount a = IthacaAccount(payable(msg.sender));
+        if (a.getContextKeyHash() != keyHash || a.policyOf(keyHash) != address(this)) {
+            revert NotHooked();
+        }
+    }
+
+    function _hookSlot(bytes32 keyHash) internal view returns (uint256) {
+        return uint256(keccak256(abi.encode(msg.sender, keyHash, _HOOK_SEED)));
+    }
+
+    function _tstore(uint256 slot, uint256 v) internal {
+        assembly ("memory-safe") {
+            tstore(slot, v)
+        }
+    }
+
+    function _tload(uint256 slot) internal view returns (uint256 v) {
+        assembly ("memory-safe") {
+            v := tload(slot)
+        }
     }
 
     /// @dev The EOA's own key (zero) or a super admin key must be the one running the batch.

@@ -2354,4 +2354,89 @@ contract SpotPolicyTest is BaseTest {
         a.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
         used = vm.lastCallGas().gasTotalUsed;
     }
+
+    // ─── Internal review ────────────────────────────────────────────────
+
+    /// @dev Another key of the account, a plain dapp key whose scope reaches the policy.
+    function _otherKey() internal returns (PassKey memory other) {
+        other = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, other.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, other.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        _runRoot(d, g);
+    }
+
+    /// @dev Review PoC: another key calls `postCheck` with a forged context that books the
+    /// user's own token for the agent, which the agent could then sell.
+    function testDirectPostCheckFromOtherKeyRefused() public {
+        MockPaymentToken x = new MockPaymentToken();
+        x.mint(d.eoa, 500e18);
+        ERC7821.Call[] memory c = new ERC7821.Call[](1);
+        c[0].to = address(policy);
+        c[0].data = abi.encodeCall(
+            SpotPolicy.postCheck,
+            (
+                k.keyHash,
+                abi.encode(
+                    address(usdc),
+                    uint256(0),
+                    address(x),
+                    uint256(0),
+                    usdc.balanceOf(d.eoa),
+                    uint256(0)
+                )
+            )
+        );
+        _keyReverts(_otherKey(), c, _sel(SpotPolicy.NotHooked.selector));
+        (uint128 units,) = policy.bookOf(d.eoa, k.keyHash, address(x));
+        assertEq(units, 0);
+        _swapReverts(
+            _fair(address(x), 500e18, address(usdc), 1e6),
+            abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(x))
+        );
+    }
+
+    /// @dev Another key, and the EOA itself, calling `preCheck` with a valid swap are refused,
+    /// so neither burns the agent's sequence nor claims a handed-over leaf.
+    function testDirectPreCheckOutsideTheKeysBatchRefused() public {
+        ERC7821.Call[] memory swap = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
+        ERC7821.Call[] memory c = new ERC7821.Call[](1);
+        c[0].to = address(policy);
+        c[0].data = abi.encodeCall(SpotPolicy.preCheck, (k.keyHash, address(0), 0, swap));
+        _keyReverts(_otherKey(), c, _sel(SpotPolicy.NotHooked.selector));
+
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(c, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(c, nonce))));
+        vm.expectRevert(SpotPolicy.NotHooked.selector);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+
+        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+        _runAgent(swap);
+    }
+
+    /// @dev After a revoke the policy's rows for the key stay (revoke does not call
+    /// `onUninstall`). The same key authorized again as a plain key with a broad scope runs its
+    /// own batch, but the account no longer names this policy for it, so both hooks refuse.
+    function testHooksRefusedForTheSameKeyAfterRevoke() public {
+        ERC7821.Call[] memory g = new ERC7821.Call[](3);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.revoke.selector, k.keyHash);
+        g[1].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k.k);
+        g[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        _runRoot(d, g);
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
+        (,,, bool installed,,,,) = policy.states(d.eoa, k.keyHash);
+        assertTrue(installed);
+
+        ERC7821.Call[] memory swap = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
+        ERC7821.Call[] memory c = new ERC7821.Call[](1);
+        c[0].to = address(policy);
+        c[0].data = abi.encodeCall(SpotPolicy.preCheck, (k.keyHash, address(0), 0, swap));
+        _agentReverts(c, _sel(SpotPolicy.NotHooked.selector));
+        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+    }
 }
