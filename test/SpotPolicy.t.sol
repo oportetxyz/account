@@ -884,8 +884,9 @@ contract SpotPolicyTest is BaseTest {
             refCost[address(link)] = c += pay;
 
             uint256 x = u * bound(pcts[i], 0, 100) / 100;
-            _swap(_fair(address(link), x, address(usdc), 0));
+            // A zero sell is a zero approve, which the account refuses from a key.
             if (x != 0) {
+                _swap(_fair(address(link), x, address(usdc), 0));
                 uint256 share = (c * x + u - 1) / u;
                 u -= x;
                 c -= share;
@@ -1084,21 +1085,18 @@ contract SpotPolicyTest is BaseTest {
         assertEq(nft.getApproved(7), address(0));
     }
 
-    /// @dev Token id 0 is encoded where an ERC-20 amount sits, so the guard reads it as a zero
-    /// approval: not counted, not revoked. The approval stands after the batch.
-    function _nftIdZeroGoesThrough(ERC7821.Call memory c) internal {
-        _runAgent(_one(c));
-        assertEq(nft.getApproved(0), ATTACKER);
-        vm.prank(ATTACKER);
-        nft.transferFrom(d.eoa, ATTACKER, 0);
-        assertEq(nft.ownerOf(0), ATTACKER);
+    /// @dev Token id 0 is encoded where an ERC-20 amount sits, so the guard would read it as a
+    /// zero approval, neither counted nor revoked. A zero approve from a key is refused instead.
+    function _nftIdZeroRefused(ERC7821.Call memory c) internal {
+        _agentReverts(_one(c), _sel(GuardedExecutor.ZeroApproval.selector));
+        assertEq(nft.getApproved(0), address(0));
     }
 
     function testApprovalsWithPolicyRemoved() public {
         ERC7821.Call[] memory c = _approvals();
         _runRoot(d, _one(_install(address(0), "")));
         _approvalsRefusedWithoutEntries(c, 0);
-        _nftIdZeroGoesThrough(c[3]);
+        _nftIdZeroRefused(c[3]);
     }
 
     function testApprovalsWithPolicyNeverSet() public {
@@ -1112,7 +1110,7 @@ contract SpotPolicyTest is BaseTest {
         _runRoot(d, g);
         assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
         _approvalsRefusedWithoutEntries(c, 0);
-        _nftIdZeroGoesThrough(c[3]);
+        _nftIdZeroRefused(c[3]);
     }
 
     /// @dev A revoked policy still set on the key refuses every batch in `preCheck`, token id 0
@@ -1197,7 +1195,7 @@ contract SpotPolicyTest is BaseTest {
         _agentReverts(route, over);
 
         _approvalsRefusedWithoutEntries(c, 1);
-        _nftIdZeroGoesThrough(c[3]);
+        _nftIdZeroRefused(c[3]);
     }
 
     /// @dev A hooked key's batch revokes an approval by approving amount 0 after it. On an
@@ -1571,7 +1569,8 @@ contract SpotPolicyTest is BaseTest {
     }
 
     /// @dev An ERC-721 fits the swap shape. Before: token 7 went to the router, and the
-    /// account's approval reset approved token 0 to it. Now: refused in `preCheck`.
+    /// account's approval reset approved token 0 to it. Now: refused in `preCheck`, which is
+    /// the ERC-721 obligation `IPolicyHook.preCheck` puts on a policy that lets `approve` through.
     function testNftRefused() public {
         MockNFT nft = new MockNFT();
         nft.mint(d.eoa, 0);

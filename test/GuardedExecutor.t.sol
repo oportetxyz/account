@@ -728,7 +728,8 @@ contract GuardedExecutorTest is BaseTest {
                 address token = tokens[_randomUniform() % tokens.length];
                 uint256 amount = _bound(_randomUniform(), 0, 0.000001 ether);
                 if (token != address(0) && _randomChance(4)) {
-                    uint256 approveAmount = _bound(_randomUniform(), 0, 0.000001 ether);
+                    // A zero approve from a key is refused (`ZeroApproval`), see `testZeroApproveRefused`.
+                    uint256 approveAmount = _bound(_randomUniform(), 1, 0.000001 ether);
                     calls[i].to = token;
                     calls[i].data = abi.encodeWithSignature(
                         "approve(address,uint256)", address(0xb0b), approveAmount
@@ -973,9 +974,8 @@ contract GuardedExecutorTest is BaseTest {
             uint160(1 ether),
             uint48(block.timestamp + 1 days)
         );
-        // Zero approvals and a call without a selector are left alone.
-        calls[2].to = token;
-        calls[2].data = abi.encodeWithSignature("approve(address,uint256)", address(0xc0c), 0);
+        // A zero Permit2 approval and a call without a selector are left alone.
+        calls[2].to = address(0xd0d);
         calls[3].to = _PERMIT2;
         calls[3].data = abi.encodeWithSignature(
             "approve(address,address,uint160,uint48)",
@@ -999,6 +999,50 @@ contract GuardedExecutorTest is BaseTest {
         assertTrue(ok);
         (uint160 amount,,) = abi.decode(result, (uint160, uint48, uint48));
         assertEq(amount, 0);
+    }
+
+    /// @dev A key that is not a super admin may not approve a zero amount, hooked or not: on an
+    /// ERC-721 it approves token id 0. A super admin may, and the account's own reset after a
+    /// batch is not a call by the key, so it still clears the approvals.
+    function testZeroApproveRefused() public {
+        DelegatedEOA memory d = _randomEIP7702DelegatedEOA();
+        PassKey memory k = _randomSecp256k1PassKey();
+        PassKey memory admin = _randomSecp256k1PassKey();
+        admin.k.isSuperAdmin = true;
+        address token = address(paymentToken);
+        vm.startPrank(d.eoa);
+        d.d.authorize(k.k);
+        d.d.authorize(admin.k);
+        d.d.setCanExecute(k.keyHash, _ANY_TARGET, _ANY_FN_SEL, true);
+        d.d.setSpendLimit(k.keyHash, token, GuardedExecutor.SpendPeriod.Day, 1 ether);
+        vm.stopPrank();
+
+        ERC7821.Call[] memory calls = new ERC7821.Call[](1);
+        calls[0].to = token;
+        calls[0].data = abi.encodeWithSignature("approve(address,uint256)", address(0xb0b), 0);
+
+        _executeRefused(d, k, calls, GuardedExecutor.ZeroApproval.selector);
+        address allowAll = address(new AllowAllPolicy());
+        vm.prank(d.eoa);
+        d.d.setPolicy(k.keyHash, allowAll, "");
+        _executeRefused(d, k, calls, GuardedExecutor.ZeroApproval.selector);
+
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory sig = _sig(admin, d.d.computeDigest(calls, nonce));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(calls, abi.encodePacked(nonce, sig)));
+    }
+
+    function _executeRefused(
+        DelegatedEOA memory d,
+        PassKey memory k,
+        ERC7821.Call[] memory calls,
+        bytes4 err
+    ) internal {
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(calls, abi.encodePacked(nonce, _sig(k, d.d.computeDigest(calls, nonce))));
+        vm.expectRevert(err);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
     }
 
     function _deployPermit2() internal {
