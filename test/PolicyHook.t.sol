@@ -573,6 +573,42 @@ contract PolicyHookTest is BaseTest, SafeSingletonDeployer {
         assertEq(usdc.balanceOf(FEE_TO), 0);
     }
 
+    /// @dev `checkPay` runs under the policy lock: a root-signed batch it submits is refused.
+    function testCheckPayCannotReenterExecute() public {
+        ReenterPolicy bad = new ReenterPolicy();
+        _runRoot(d, _two(_feeEntry(), _install(address(bad), "")));
+        // A separate nonce sequence, so the intent's own nonce is not what refuses it.
+        ERC7821.Call[] memory inner = _one(_transferCall(address(usdc), address(0xb0b), 1));
+        uint256 nonce = d.d.getNonce(1);
+        bad.arm(
+            d.eoa,
+            abi.encode(inner, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(inner, nonce))))
+        );
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);
+
+        assertEq(oc.execute(abi.encode(u)), GuardedExecutor.PolicyForbidden.selector);
+        assertEq(usdc.balanceOf(address(0xb0b)), 0);
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+    }
+
+    /// @dev A policy address that has no code (here its code is cleared after install) refuses
+    /// the batch and the fee, instead of passing them on an empty success.
+    function testPolicyWithoutCodeFailsClosed() public {
+        _runRoot(d, _two(_feeEntry(), _install(address(rec), "")));
+        vm.etch(address(rec), "");
+        _agentReverts(
+            _one(_transferCall(address(usdc), FEE_TO, 1e6)),
+            _sel(GuardedExecutor.PolicyForbidden.selector)
+        );
+        Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);
+        assertEq(oc.execute(abi.encode(u)), GuardedExecutor.PolicyForbidden.selector);
+        assertEq(usdc.balanceOf(FEE_TO), 0);
+
+        // `postCheck` alone, through the helper called directly: no code, no pass.
+        vm.expectRevert(GuardedExecutor.PolicyForbidden.selector);
+        PolicyHooks(_policyHooks()).afterBatch(k.keyHash, address(rec), new ERC7821.Call[](0));
+    }
+
     function testNoPolicyFeeUnchanged() public {
         _runRoot(d, _one(_feeEntry()));
         Orchestrator.Intent memory u = _agentIntent(_one(_target("a")), 1e6, FEE_TO);

@@ -89,7 +89,7 @@ contract RecordingPolicy is IPolicyHook {
     }
 }
 
-/// @dev Tries to run a batch the agent key signed while its own hook is running.
+/// @dev Tries to run a signed batch while its own `preCheck` or `checkPay` is running.
 contract ReenterPolicy is IPolicyHook {
     address public account;
     bytes public executionData;
@@ -107,18 +107,23 @@ contract ReenterPolicy is IPolicyHook {
         external
         returns (bytes memory)
     {
-        if (executionData.length != 0) {
-            bytes memory data = executionData;
-            delete executionData;
-            ERC7821(payable(account))
-                .execute(0x0100000000007821000100000000000000000000000000000000000000000000, data);
-        }
+        _reenter();
         return "";
     }
 
     function postCheck(bytes32, bytes calldata) external pure {}
 
-    function checkPay(bytes32, address, uint256, address) external pure {}
+    function checkPay(bytes32, address, uint256, address) external {
+        _reenter();
+    }
+
+    function _reenter() internal {
+        if (executionData.length == 0) return;
+        bytes memory data = executionData;
+        delete executionData;
+        ERC7821(payable(account))
+            .execute(0x0100000000007821000100000000000000000000000000000000000000000000, data);
+    }
 }
 
 /// @dev A broken policy: a 4 KB return from `preCheck` (over the cap, inside the gas ceiling),

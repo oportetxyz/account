@@ -146,7 +146,8 @@ contract PolicyHooks {
         _setPolicyLock(false);
     }
 
-    /// @dev Runs `checkPay` when a hooked key pays an intent fee.
+    /// @dev Runs `checkPay` when a hooked key pays an intent fee, under the policy lock like the
+    /// other hooks, so the policy cannot run a batch or a second `pay` from inside it.
     function beforePay(
         bytes32 keyHash,
         address policy,
@@ -154,11 +155,13 @@ contract PolicyHooks {
         uint256 amount,
         address recipient
     ) external payable {
+        _setPolicyLock(true);
         _callHook(
             policy,
             _POLICY_POSTCHECK_GAS,
             abi.encodeCall(IPolicyHook.checkPay, (keyHash, token, amount, recipient))
         );
+        _setPolicyLock(false);
     }
 
     /// @dev Sets the transient policy lock.
@@ -176,6 +179,7 @@ contract PolicyHooks {
     }
 
     /// @dev Calls a hook; bubbles its revert (cut to the cap) and refuses an oversized return.
+    /// Refuses a policy with no code, which would otherwise pass every hook on an empty success.
     function _callHook(address policy, uint256 gasCap, bytes memory data)
         internal
         returns (bytes memory ret)
@@ -185,7 +189,12 @@ contract PolicyHooks {
         // `(bool ok, bytes memory r) = policy.call{gas: gasCap}(data);`
         // `if (!ok) revert(r[:min(r.length, cap)]);`
         // `if (r.length > cap) revert PolicyForbidden();` `ret = r;`
+        // Preceded by `if (policy.code.length == 0) revert PolicyForbidden();`.
         assembly ("memory-safe") {
+            if iszero(extcodesize(policy)) {
+                mstore(0x00, 0xa157d1cf) // `PolicyForbidden()`.
+                revert(0x1c, 0x04)
+            }
             let ok := call(gasCap, policy, 0, add(data, 0x20), mload(data), 0x00, 0x00)
             let n := returndatasize()
             if iszero(ok) {
