@@ -1,0 +1,1369 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.4;
+
+import "./Base.t.sol";
+import {ECDSA} from "solady/utils/ECDSA.sol";
+import {SafeCastLib} from "solady/utils/SafeCastLib.sol";
+import {SpotPolicy} from "../src/SpotPolicy.sol";
+import {UpstreamIthacaAccount} from "./upstream/UpstreamIthacaAccount.sol";
+import {GriefPolicy, RouteTarget} from "./utils/mocks/MockPolicyHooks.sol";
+import {
+    MockRouter,
+    FeeToken,
+    RebasingToken,
+    MockNFT,
+    LiarToken
+} from "./utils/mocks/MockSpotTokens.sol";
+
+/// @dev The spot swap policy on the account: fair swaps, refusals, the holdings book, lazy
+/// seeding, revoke and the fee path. Each attack test was first shown working against the
+/// unguarded design; here it stays as a refusal test.
+contract SpotPolicyTest is BaseTest {
+    MockPaymentToken usdc;
+    MockPaymentToken weth;
+    MockPaymentToken pepe;
+    MockRouter router;
+    SpotPolicy policy;
+    address attester;
+    uint256 attesterKey;
+    address constant ATTACKER = address(0xbad);
+    address constant REVOKER = address(0xc01d);
+
+    DelegatedEOA d;
+    PassKey k;
+
+    // 2026-01-01T00:00:00Z
+    uint256 constant T0 = 1_767_225_600;
+
+    function setUp() public override {
+        super.setUp();
+        vm.warp(T0 + 12 hours);
+        usdc = new MockPaymentToken();
+        weth = new MockPaymentToken();
+        pepe = new MockPaymentToken();
+        router = new MockRouter();
+        (attester, attesterKey) = _randomSigner();
+        policy = new SpotPolicy(address(usdc), address(router), attester, REVOKER);
+        d = _randomEIP7702DelegatedEOA();
+        k = _randomSecp256k1PassKey();
+        usdc.mint(d.eoa, 10_000e6);
+        weth.mint(d.eoa, 10e18);
+        pepe.mint(d.eoa, 1_000e18);
+        // The user hands over all their WETH, at the mock's price of about 3,333 USDC.
+        seeds.push(SpotPolicy.Holding(address(weth), 10e18, 33_333e6));
+        _runRoot(d, _grantCalls(SpotPolicy.Period.Day, 250e6, address(policy)));
+    }
+
+    // ─── Helpers ────────────────────────────────────────────────────────
+
+    function _grantCalls(SpotPolicy.Period period, uint256 limit, address hook)
+        internal
+        view
+        returns (ERC7821.Call[] memory c)
+    {
+        c = new ERC7821.Call[](5);
+        c[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k.k);
+        c[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(policy),
+            SpotPolicy.declare.selector,
+            true
+        );
+        c[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k.keyHash, _ANY_TARGET, bytes4(0x095ea7b3), true
+        );
+        c[3].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(router),
+            MockRouter.exec.selector,
+            true
+        );
+        // No fee entry by default: on the main path our relay sponsors the gas.
+        c[4] = _install(hook, _init(period, limit, false, address(pepe)));
+    }
+
+    uint256 constant FEE_CAP = 5e6;
+    /// @dev Stands in for the relay's `fee_recipient` (one address in its config).
+    address constant RELAY_FEE = address(0xFEE);
+    /// @dev The fee receiver `_init` pins; zero (the default) refuses every fee.
+    address pin;
+    /// @dev The holdings `_init` hands the agent at grant.
+    SpotPolicy.Holding[] seeds;
+
+    /// @dev The optional paid fallback, for when our relay does not sponsor: a USDC fee entry,
+    /// and the policy re-installed with the relay's fee receiver pinned.
+    function _grantPaidFallback() internal {
+        pin = RELAY_FEE;
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            k.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            FEE_CAP
+        );
+        c[1] = _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)));
+        _runRoot(d, c);
+    }
+
+    function _init(SpotPolicy.Period period, uint256 limit, bool listIsAllow, address token)
+        internal
+        view
+        returns (bytes memory)
+    {
+        address[] memory list = new address[](1);
+        list[0] = token;
+        return abi.encode(period, limit, listIsAllow, pin, list, _root(_leaves()));
+    }
+
+    function _install(address hook, bytes memory initData)
+        internal
+        view
+        returns (ERC7821.Call memory c)
+    {
+        c.data = abi.encodeCall(GuardedExecutor.setPolicy, (k.keyHash, hook, initData));
+    }
+
+    function _one(ERC7821.Call memory c) internal pure returns (ERC7821.Call[] memory a) {
+        a = new ERC7821.Call[](1);
+        a[0] = c;
+    }
+
+    function _runRoot(DelegatedEOA memory a, ERC7821.Call[] memory calls) internal {
+        uint256 nonce = a.d.getNonce(0);
+        bytes memory sig = _sig(a, a.d.computeDigest(calls, nonce));
+        a.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(calls, abi.encodePacked(nonce, sig)));
+    }
+
+    function _signedByAgent(ERC7821.Call[] memory calls, uint256 nonce)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes memory sig = _sig(k, d.d.computeDigest(calls, nonce));
+        return abi.encode(calls, abi.encodePacked(nonce, sig));
+    }
+
+    function _runAgent(ERC7821.Call[] memory calls) internal {
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, _signedByAgent(calls, d.d.getNonce(0)));
+    }
+
+    struct SwapArgs {
+        address tokenIn;
+        uint256 amountIn;
+        address tokenOut;
+        uint256 declaredMin;
+        uint256 attestedMin;
+        uint256 expiry;
+        uint256 signerKey;
+        address payTo;
+        uint256 payOut;
+        address payTo2;
+        uint256 payOut2;
+        address target;
+        /// @dev Sent after the attestation as is when set; otherwise the helper attaches the
+        /// granted leaf for the token in, if it has one and it is not claimed yet.
+        bytes claim;
+        bool noAutoClaim;
+    }
+
+    uint256 attestations;
+
+    // ─── Holdings tree (sorted pairs, as Solady's MerkleProofLib checks) ──
+
+    function _leaf(SpotPolicy.Holding memory h) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(h.token, h.units, h.cost))));
+    }
+
+    function _leaves() internal view returns (bytes32[] memory l) {
+        l = new bytes32[](seeds.length);
+        for (uint256 i; i < l.length; ++i) {
+            l[i] = _leaf(seeds[i]);
+        }
+    }
+
+    function _up(bytes32[] memory l) internal pure returns (bytes32[] memory u) {
+        u = new bytes32[]((l.length + 1) / 2);
+        for (uint256 i; i < u.length; ++i) {
+            if (2 * i + 1 == l.length) {
+                u[i] = l[2 * i];
+                continue;
+            }
+            (bytes32 a, bytes32 b) =
+                l[2 * i] < l[2 * i + 1] ? (l[2 * i], l[2 * i + 1]) : (l[2 * i + 1], l[2 * i]);
+            u[i] = keccak256(abi.encodePacked(a, b));
+        }
+    }
+
+    function _root(bytes32[] memory l) internal pure returns (bytes32) {
+        if (l.length == 0) return bytes32(0);
+        while (l.length > 1) l = _up(l);
+        return l[0];
+    }
+
+    function _proof(bytes32[] memory l, uint256 idx) internal pure returns (bytes32[] memory p) {
+        p = new bytes32[](32);
+        uint256 n;
+        while (l.length > 1) {
+            uint256 sib = idx ^ 1;
+            if (sib < l.length) p[n++] = l[sib];
+            idx /= 2;
+            l = _up(l);
+        }
+        assembly ("memory-safe") {
+            mstore(p, n)
+        }
+    }
+
+    /// @dev The claim for `seeds[i]`, as the agent would attach it.
+    function _claimFor(uint256 i) internal view returns (bytes memory) {
+        SpotPolicy.Holding memory h = seeds[i];
+        return abi.encode(h.units, h.cost, _proof(_leaves(), i));
+    }
+
+    function _claimed(address token) internal view returns (bool c) {
+        (,, c,,) = policy.rows(d.eoa, k.keyHash, _epoch(), token);
+    }
+
+    function _autoClaim(SwapArgs memory a) internal view returns (bytes memory) {
+        if (a.claim.length != 0 || a.noAutoClaim || _claimed(a.tokenIn)) return a.claim;
+        for (uint256 i; i < seeds.length; ++i) {
+            if (seeds[i].token == a.tokenIn) return _claimFor(i);
+        }
+        return "";
+    }
+
+    function _fair(address tokenIn, uint256 amountIn, address tokenOut, uint256 out)
+        internal
+        returns (SwapArgs memory a)
+    {
+        a.tokenIn = tokenIn;
+        a.amountIn = amountIn;
+        a.tokenOut = tokenOut;
+        a.declaredMin = out * 99 / 100;
+        a.attestedMin = a.declaredMin;
+        // A fresh expiry per quote, so two equal swaps carry two attestations.
+        a.expiry = block.timestamp + 60 + ++attestations;
+        a.signerKey = attesterKey;
+        a.payTo = d.eoa;
+        a.payOut = out;
+        a.target = address(0x2);
+    }
+
+    function _swapCalls(SwapArgs memory a) internal view returns (ERC7821.Call[] memory c) {
+        bytes32 digest = policy.attestationDigest(
+            d.eoa,
+            k.keyHash,
+            a.tokenIn,
+            a.amountIn,
+            a.tokenOut,
+            a.attestedMin,
+            a.expiry,
+            policy.sequence(d.eoa, k.keyHash)
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(a.signerKey, ECDSA.toEthSignedMessageHash(digest));
+        c = new ERC7821.Call[](3);
+        c[0].to = address(policy);
+        c[0].data = abi.encodeCall(
+            SpotPolicy.declare,
+            (a.tokenOut, a.declaredMin, a.expiry, abi.encodePacked(r, s, v, _autoClaim(a)))
+        );
+        c[1].to = a.tokenIn;
+        c[1].data = abi.encodeWithSelector(0x095ea7b3, address(router), a.amountIn);
+        c[2].to = address(router);
+        c[2].data = abi.encodeCall(
+            MockRouter.exec,
+            (
+                address(0x1),
+                a.tokenIn,
+                a.amountIn,
+                a.target,
+                abi.encode(a.tokenOut, a.payTo, a.payOut, a.payTo2, a.payOut2)
+            )
+        );
+    }
+
+    function _swap(SwapArgs memory a) internal {
+        _runAgent(_swapCalls(a));
+    }
+
+    /// @dev Builds and signs first: expectRevert binds to the next call, and building reads views.
+    function _agentReverts(ERC7821.Call[] memory calls, bytes memory err) internal {
+        bytes memory data = _signedByAgent(calls, d.d.getNonce(0));
+        vm.expectRevert(err);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+    }
+
+    function _swapReverts(SwapArgs memory a, bytes memory err) internal {
+        _agentReverts(_swapCalls(a), err);
+    }
+
+    function _sel(bytes4 selector) internal pure returns (bytes memory) {
+        return abi.encodePacked(selector);
+    }
+
+    function _spent() internal view returns (uint256 amount) {
+        amount = policy.spentOf(d.eoa, k.keyHash);
+    }
+
+    // ─── Fair swaps ─────────────────────────────────────────────────────
+
+    function testFairBuy() public {
+        uint256 usdcBefore = usdc.balanceOf(d.eoa);
+        uint256 wethBefore = weth.balanceOf(d.eoa);
+
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+
+        assertEq(usdcBefore - usdc.balanceOf(d.eoa), 100e6);
+        assertEq(weth.balanceOf(d.eoa) - wethBefore, 0.03e18);
+        assertEq(usdc.allowance(d.eoa, address(router)), 0);
+        assertEq(_spent(), 100e6);
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(policy));
+    }
+
+    function testFairSell() public {
+        uint256 usdcBefore = usdc.balanceOf(d.eoa);
+
+        _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+
+        assertEq(usdc.balanceOf(d.eoa) - usdcBefore, 100e6);
+        assertEq(weth.allowance(d.eoa, address(router)), 0);
+        assertEq(_spent(), 100e6);
+    }
+
+    // ─── Destination lock and price floor ───────────────────────────────
+
+    function testOutputToAnotherAddressReverts() public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.payTo = ATTACKER;
+        _swapReverts(a, _sel(SpotPolicy.BelowMinOut.selector));
+    }
+
+    function testDustToAccountRestElsewhereReverts() public {
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 3_000e6);
+        a.payOut = 1;
+        a.payTo2 = ATTACKER;
+        a.payOut2 = 3_000e6 - 1;
+        _swapReverts(a, _sel(SpotPolicy.BelowMinOut.selector));
+    }
+
+    function testDeclaredMinBelowAttestedReverts() public {
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 3_000e6);
+        a.declaredMin = 1;
+        _swapReverts(a, _sel(SpotPolicy.BadAttestation.selector));
+    }
+
+    function testExpiredAttestationReverts() public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.expiry = block.timestamp - 1;
+        _swapReverts(a, _sel(SpotPolicy.AttestationExpired.selector));
+    }
+
+    function testWrongSignerReverts() public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        (, a.signerKey) = _randomSigner();
+        _swapReverts(a, _sel(SpotPolicy.BadAttestation.selector));
+    }
+
+    function testAttestationReplayReverts() public {
+        ERC7821.Call[] memory c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        _runAgent(c);
+        _agentReverts(c, _sel(SpotPolicy.BadAttestation.selector));
+    }
+
+    // ─── Tokens ─────────────────────────────────────────────────────────
+
+    function testBlacklistedBuyReverts() public {
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(pepe), 1e18),
+            abi.encodeWithSelector(SpotPolicy.TokenNotAllowed.selector, address(pepe))
+        );
+    }
+
+    function testBlacklistedSellReverts() public {
+        _swapReverts(
+            _fair(address(pepe), 1e18, address(usdc), 100e6),
+            abi.encodeWithSelector(SpotPolicy.TokenNotAllowed.selector, address(pepe))
+        );
+    }
+
+    function testTokenToTokenWithoutUsdcReverts() public {
+        _swapReverts(
+            _fair(address(weth), 1e18, address(pepe), 1e18),
+            _sel(SpotPolicy.NotOneSideUsdc.selector)
+        );
+    }
+
+    function testTokenBoughtAfterGrantCanBeSold() public {
+        MockPaymentToken fresh = new MockPaymentToken();
+
+        _swap(_fair(address(usdc), 100e6, address(fresh), 500e18));
+        assertEq(fresh.balanceOf(d.eoa), 500e18);
+
+        _swap(_fair(address(fresh), 500e18, address(usdc), 99e6));
+        assertEq(fresh.balanceOf(d.eoa), 0);
+        // The sell returned 99 but the units cost 100: the book cost counts.
+        assertEq(_spent(), 200e6);
+    }
+
+    function testRouterPullingMoreThanDeclaredReverts() public {
+        ERC7821.Call[] memory c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        c[2].data = abi.encodeCall(
+            MockRouter.exec,
+            (
+                address(0x1),
+                address(usdc),
+                uint256(101e6),
+                address(0x2),
+                abi.encode(address(weth), d.eoa, uint256(0.03e18), address(0), uint256(0))
+            )
+        );
+        _agentReverts(c, _sel(SpotPolicy.BadShape.selector));
+    }
+
+    // ─── Limit per period ───────────────────────────────────────────────
+
+    function testDailyLimitHoldsAndResets() public {
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+
+        SwapArgs memory third = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        _swapReverts(third, _sel(SpotPolicy.OverLimit.selector));
+
+        vm.warp(T0 + 1 days);
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        assertEq(_spent(), 100e6);
+    }
+
+    function testMonthlyLimitHoldsAndResets() public {
+        _runRoot(d, _reconfigure(SpotPolicy.Period.Month, 150e6));
+
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        vm.warp(T0 + 20 days);
+        SwapArgs memory over = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        _swapReverts(over, _sel(SpotPolicy.OverLimit.selector));
+
+        vm.warp(T0 + 31 days); // 2026-02-01
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        assertEq(_spent(), 100e6);
+    }
+
+    function _reconfigure(SpotPolicy.Period period, uint256 limit)
+        internal
+        view
+        returns (ERC7821.Call[] memory)
+    {
+        return _one(_install(address(policy), _init(period, limit, false, address(pepe))));
+    }
+
+    // ─── What a hooked key and its hook cannot do ───────────────────────
+
+    function testAgentCannotRewriteItsPolicyRows() public {
+        ERC7821.Call memory c;
+        c.to = address(policy);
+        c.data = abi.encodeCall(
+            SpotPolicy.onInstall,
+            (k.keyHash, _init(SpotPolicy.Period.Day, type(uint256).max, false, address(pepe)))
+        );
+        _agentReverts(_one(c), _sel(SpotPolicy.BadShape.selector));
+    }
+
+    // ─── Hostile agent and attester ─────────────────────────────────────
+
+    /// @dev Agent and
+    /// attester both hostile, a dust floor signed. Seeded 10 WETH at 30,000 cost, limit 500.
+    function testBothHostileSellEverything() public {
+        _regrant(500e6, address(weth), 10e18, 30_000e6);
+        MockPaymentToken link = new MockPaymentToken();
+        link.mint(d.eoa, 1_000e18);
+
+        _swapReverts(
+            _fair(address(weth), 10e18, address(usdc), 1), _sel(SpotPolicy.OverLimit.selector)
+        );
+        // A deposit after the grant is not in the book.
+        _swapReverts(
+            _fair(address(link), 1_000e18, address(usdc), 1),
+            abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(link))
+        );
+
+        // The largest dumped sell moves at most one limit of book cost, then nothing more.
+        uint256 x = uint256(10e18) * 500 / 30_000;
+        _swapReverts(
+            _fair(address(weth), x + 1, address(usdc), 1), _sel(SpotPolicy.OverLimit.selector)
+        );
+        _swap(_fair(address(weth), x, address(usdc), 1));
+        assertEq(_spent(), 500e6);
+        _swapReverts(
+            _fair(address(weth), 1e15, address(usdc), 1), _sel(SpotPolicy.OverLimit.selector)
+        );
+
+        vm.warp(block.timestamp + 1 days);
+        _swap(_fair(address(weth), x, address(usdc), 1));
+        assertLe(_spent(), 500e6);
+        assertEq(weth.balanceOf(d.eoa), 10e18 - 2 * x);
+        assertEq(link.balanceOf(d.eoa), 1_000e18);
+    }
+
+    /// @dev A leaked attester key used to keep working with no stop. Now the
+    /// cold revoker stops the deployment.
+    function testLeakedAttesterCannotBeStopped() public {
+        vm.prank(REVOKER);
+        policy.revoke();
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.PolicyRevoked.selector)
+        );
+        assertEq(_spent(), 0);
+    }
+
+    // ─── The holdings book ──────────────────────────────────────────────
+
+    /// @dev Replaces the grant with one seeded holding (none when `units` is 0).
+    function _regrant(uint256 limit, address token, uint128 units, uint64 cost) internal {
+        delete seeds;
+        if (units != 0) seeds.push(SpotPolicy.Holding(token, units, cost));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, limit, false, address(pepe)))
+            )
+        );
+    }
+
+    function _row(address token) internal view returns (bool seen, uint128 units, uint64 cost) {
+        (uint256 epoch) = _epoch();
+        (, seen,, units, cost) = policy.rows(d.eoa, k.keyHash, epoch, token);
+    }
+
+    function _epoch() internal view returns (uint256 e) {
+        (,,,, uint32 epoch,,,) = policy.states(d.eoa, k.keyHash);
+        e = epoch;
+    }
+
+    /// @dev Buy then sell at a fair price; the row ends at zero with the marker kept.
+    function testBookBuyThenSell() public {
+        MockPaymentToken link = new MockPaymentToken();
+        _swap(_fair(address(usdc), 100e6, address(link), 10e18));
+        (bool seen, uint128 units, uint64 cost) = _row(address(link));
+        assertTrue(seen);
+        assertEq(units, 10e18);
+        assertEq(cost, 100e6);
+
+        _swap(_fair(address(link), 10e18, address(usdc), 101e6));
+        (seen, units, cost) = _row(address(link));
+        assertTrue(seen);
+        assertEq(units, 0);
+        assertEq(cost, 0);
+        assertEq(_spent(), 201e6);
+    }
+
+    /// @dev A token with no row, and a sell above the row's units.
+    function testSellOutsideBookRefused() public {
+        weth.mint(d.eoa, 1e18);
+        _swapReverts(
+            _fair(address(weth), 10e18 + 1, address(usdc), 100e6),
+            abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(weth))
+        );
+        MockPaymentToken link = new MockPaymentToken();
+        link.mint(d.eoa, 1e18);
+        _swapReverts(
+            _fair(address(link), 1e18, address(usdc), 1e6),
+            abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(link))
+        );
+    }
+
+    /// @dev A buy whose route delivers D extra units for 1 USDC dilutes the cost; then
+    /// the user's 10 units are dumped. Value taken per dollar counted never beats the plain case.
+    function testFuzzDilutionNeverPays(uint256 dExtra) public {
+        dExtra = bound(dExtra, 0, 20e18);
+        uint64 c = 30_000e6;
+        _regrant(1e15, address(weth), 10e18, c);
+        SwapArgs memory buy = _fair(address(usdc), 1e6, address(weth), 0);
+        buy.payOut = dExtra;
+        _swap(buy);
+        uint256 before = _spent();
+        _swap(_fair(address(weth), 10e18, address(usdc), 1));
+        uint256 counted = _spent() - before;
+        uint256 taken = 10e18 - (dExtra < 10e18 ? dExtra : 10e18);
+        // taken / counted <= 10e18 / c
+        assertLe(taken * c, 10e18 * counted);
+    }
+
+    /// @dev 1,000 sells of 1 unit each count at least 1 and sum to one sell of 1,000.
+    function testDustSellsRoundUp() public {
+        MockPaymentToken dust = new MockPaymentToken();
+        dust.mint(d.eoa, 1000);
+        _regrant(1e12, address(dust), 1000, 1500);
+        uint256 last;
+        for (uint256 i; i < 1000; ++i) {
+            _swap(_fair(address(dust), 1, address(usdc), 0));
+            uint256 now_ = _spent();
+            assertGe(now_ - last, 1);
+            last = now_;
+        }
+        assertEq(last, 1500);
+    }
+
+    /// @dev A sell above cost counts the USDC received.
+    function testSellAboveCostCountsReceived() public {
+        _regrant(250e6, address(weth), 10e18, 1_000e6);
+        _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+        assertEq(_spent(), 100e6);
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        assertEq(units, 10e18 - 0.03e18);
+        assertEq(cost, 1_000e6 - 3e6);
+    }
+
+    /// @dev A partial pull moves the row by what left the account.
+    function testPartialPullMovesRowByPaid() public {
+        router.setShort(0.02e18);
+        _swap(_fair(address(weth), 0.05e18, address(usdc), 100e6));
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        assertEq(units, 10e18 - 0.03e18);
+        // ceil(33,333e6 * 0.03 / 10)
+        assertEq(cost, 33_333e6 - 99_999_000);
+        assertEq(weth.balanceOf(d.eoa), 10e18 - 0.03e18);
+    }
+
+    /// @dev A re-grant drops old rows and holds the new seeds; bad seeds revert.
+    function testRegrantBook() public {
+        MockPaymentToken link = new MockPaymentToken();
+        _swap(_fair(address(usdc), 100e6, address(link), 10e18));
+        _regrant(250e6, address(weth), 5e18, 15_000e6);
+        (, uint128 units,) = _row(address(link));
+        assertEq(units, 0);
+        // Nothing is written at grant: the leaf enters the row on the first sell.
+        (bool seen, uint128 wUnits,) = _row(address(weth));
+        assertFalse(seen);
+        assertEq(wUnits, 0);
+        _swap(_fair(address(weth), 0.01e18, address(usdc), 33e6));
+        (, wUnits,) = _row(address(weth));
+        assertEq(wUnits, 5e18 - 0.01e18);
+        assertTrue(_claimed(address(weth)));
+    }
+
+    // ─── Lazy seeding: attacks on the claim ─────────────────────────────
+
+    /// @dev A leaf the passkey never signed: 10 WETH at a cost of 1, then dumped.
+    function testForgedLeafRefused() public {
+        _regrant(1e15, address(weth), 10e18, 33_333e6);
+        SwapArgs memory a = _fair(address(weth), 10e18, address(usdc), 1);
+        a.claim = abi.encode(uint128(10e18), uint64(1), new bytes32[](0));
+        _swapReverts(a, abi.encodeWithSelector(SpotPolicy.BadClaim.selector, address(weth)));
+    }
+
+    /// @dev The same leaf claimed twice would double the book, and a later deposit would then
+    /// be sellable.
+    function testReplayedLeafRefused() public {
+        _regrant(1e15, address(weth), 10e18, 33_333e6);
+        bytes memory claim = _claimFor(0);
+        _swap(_fair(address(weth), 1e18, address(usdc), 1));
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
+        a.claim = claim;
+        _swapReverts(a, abi.encodeWithSelector(SpotPolicy.AlreadyClaimed.selector, address(weth)));
+    }
+
+    /// @dev A leaf from the previous grant, after a re-grant that hands over nothing.
+    function testOldGrantLeafRefused() public {
+        _regrant(1e15, address(weth), 10e18, 33_333e6);
+        bytes memory claim = _claimFor(0);
+        _regrant(1e15, address(0), 0, 0);
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
+        a.claim = claim;
+        _swapReverts(a, abi.encodeWithSelector(SpotPolicy.BadClaim.selector, address(weth)));
+    }
+
+    /// @dev A valid leaf and proof from another key's grant on the same account, and from
+    /// another account's tree.
+    function testOtherKeyOrAccountLeafRefused() public {
+        _regrant(1e15, address(0), 0, 0);
+        PassKey memory k1 = k;
+        k = _randomSecp256k1PassKey();
+        delete seeds;
+        seeds.push(SpotPolicy.Holding(address(weth), 10e18, 1e6));
+        _runRoot(d, _grantCalls(SpotPolicy.Period.Day, 1e15, address(policy)));
+        bytes memory otherKey = _claimFor(0);
+        k = k1;
+        delete seeds;
+
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
+        a.claim = otherKey;
+        _swapReverts(a, abi.encodeWithSelector(SpotPolicy.BadClaim.selector, address(weth)));
+
+        // Another account's tree: same token, its own root.
+        seeds.push(SpotPolicy.Holding(address(weth), 10e18, 2e6));
+        seeds.push(SpotPolicy.Holding(address(pepe), 1e18, 1e6));
+        bytes memory otherAccount = _claimFor(0);
+        delete seeds;
+        a = _fair(address(weth), 1e18, address(usdc), 1);
+        a.claim = otherAccount;
+        _swapReverts(a, abi.encodeWithSelector(SpotPolicy.BadClaim.selector, address(weth)));
+    }
+
+    // ─── Lazy seeding: properties ───────────────────────────────────────
+
+    /// @dev The first sell carries the proof; a later sell carries none and is cheaper in bytes.
+    function testClaimOnFirstSellOnly() public {
+        SwapArgs memory first = _fair(address(weth), 0.03e18, address(usdc), 100e6);
+        uint256 withClaim = _swapCalls(first)[0].data.length;
+        _swap(first);
+        assertTrue(_claimed(address(weth)));
+        SwapArgs memory later = _fair(address(weth), 0.03e18, address(usdc), 100e6);
+        assertLt(_swapCalls(later)[0].data.length, withClaim);
+        _swap(later);
+        (, uint128 units,) = _row(address(weth));
+        assertEq(units, 10e18 - 0.06e18);
+    }
+
+    /// @dev The agent bought the token before claiming its leaf: both add up, never twice.
+    function testBuyBeforeClaimAddsUp() public {
+        _regrant(1e15, address(weth), 10e18, 30_000e6);
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        assertFalse(_claimed(address(weth)));
+        bytes memory claim = _claimFor(0);
+
+        _swap(_fair(address(weth), 1e18, address(usdc), 1));
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        assertEq(units, 10.03e18 - 1e18);
+        _swap(_fair(address(weth), units, address(usdc), 1));
+        (, units, cost) = _row(address(weth));
+        assertEq(units, 0);
+        assertEq(cost, 0);
+        assertEq(weth.balanceOf(d.eoa), 0);
+        assertEq(_spent(), 100e6 + 30_100e6);
+
+        // Sold to zero, the leaf still cannot come back.
+        weth.mint(d.eoa, 10e18);
+        SwapArgs memory again = _fair(address(weth), 1e18, address(usdc), 1);
+        again.claim = claim;
+        _swapReverts(
+            again, abi.encodeWithSelector(SpotPolicy.AlreadyClaimed.selector, address(weth))
+        );
+    }
+
+    /// @dev Two leaves for one token: one claim, whichever the agent picks.
+    function testDuplicateTokenLeavesClaimOnce() public {
+        delete seeds;
+        seeds.push(SpotPolicy.Holding(address(weth), 5e18, 15_000e6));
+        seeds.push(SpotPolicy.Holding(address(weth), 5e18, 1e6));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe)))
+            )
+        );
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
+        a.claim = _claimFor(1);
+        _swap(a);
+        SwapArgs memory b = _fair(address(weth), 1e18, address(usdc), 1);
+        b.claim = _claimFor(0);
+        _swapReverts(b, abi.encodeWithSelector(SpotPolicy.AlreadyClaimed.selector, address(weth)));
+        (, uint128 units,) = _row(address(weth));
+        assertEq(units, 4e18);
+    }
+
+    function testUsdcAndZeroCostLeavesRefused() public {
+        delete seeds;
+        seeds.push(SpotPolicy.Holding(address(usdc), 1, 1));
+        seeds.push(SpotPolicy.Holding(address(weth), 1e18, 0));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe)))
+            )
+        );
+        SwapArgs memory buy = _fair(address(usdc), 1e6, address(weth), 0.0003e18);
+        buy.claim = _claimFor(0);
+        _swapReverts(buy, abi.encodeWithSelector(SpotPolicy.BadBookRow.selector, address(usdc)));
+        SwapArgs memory sell = _fair(address(weth), 1e18, address(usdc), 1);
+        sell.claim = _claimFor(1);
+        _swapReverts(sell, abi.encodeWithSelector(SpotPolicy.BadBookRow.selector, address(weth)));
+    }
+
+    /// @dev Units past 128 bits revert and count nothing.
+    function testUnitsPast128BitsRevert() public {
+        MockPaymentToken link = new MockPaymentToken();
+        SwapArgs memory a = _fair(address(usdc), 1e6, address(link), 0);
+        a.payOut = uint256(type(uint128).max) + 1;
+        _swapReverts(a, _sel(SafeCastLib.Overflow.selector));
+        assertEq(_spent(), 0);
+    }
+
+    /// @dev The packed row against a plain two-mapping model, over buys and sells.
+    function testFuzzRowAgainstPlainModel(
+        uint64[4] memory pays,
+        uint96[4] memory gots,
+        uint8[4] memory pcts
+    ) public {
+        _regrant(1e18, address(0), 0, 0);
+        MockPaymentToken link = new MockPaymentToken();
+        uint256 u;
+        uint256 c;
+        for (uint256 i; i < 4; ++i) {
+            uint256 pay = bound(pays[i], 1, 1e12);
+            uint256 got = bound(gots[i], 1, 1e27);
+            usdc.mint(d.eoa, pay);
+            SwapArgs memory b = _fair(address(usdc), pay, address(link), 0);
+            b.payOut = got;
+            _swap(b);
+            refUnits[address(link)] = u += got;
+            refCost[address(link)] = c += pay;
+
+            uint256 x = u * bound(pcts[i], 0, 100) / 100;
+            _swap(_fair(address(link), x, address(usdc), 0));
+            if (x != 0) {
+                uint256 share = (c * x + u - 1) / u;
+                u -= x;
+                c -= share;
+            }
+            refUnits[address(link)] = u;
+            refCost[address(link)] = c;
+            (, uint128 units, uint64 cost) = _row(address(link));
+            assertEq(units, refUnits[address(link)]);
+            assertEq(cost, refCost[address(link)]);
+        }
+    }
+
+    mapping(address => uint256) refUnits;
+    mapping(address => uint256) refCost;
+
+    /// @dev A fee-on-transfer token: the book holds what arrived, and sells move it by what left.
+    function testFeeOnTransferTokenAgainstBook() public {
+        FeeToken fee = new FeeToken();
+        _swap(_fair(address(usdc), 100e6, address(fee), 100e18));
+        (, uint128 units,) = _row(address(fee));
+        assertEq(units, 99e18);
+        assertEq(fee.balanceOf(d.eoa), 99e18);
+        _swap(_fair(address(fee), 99e18, address(usdc), 100e6));
+        (, units,) = _row(address(fee));
+        assertEq(units, 0);
+        assertEq(fee.balanceOf(d.eoa), 0);
+    }
+
+    /// @dev A rebasing token: growth past the book is not sellable by the agent; after a
+    /// shrink the book keeps units the account no longer has, sellable only if they return.
+    function testRebasingTokenAgainstBook() public {
+        RebasingToken rb = new RebasingToken();
+        _swap(_fair(address(usdc), 100e6, address(rb), 100e18));
+        rb.rebase(2e18);
+        assertEq(rb.balanceOf(d.eoa), 200e18);
+        _swapReverts(
+            _fair(address(rb), 150e18, address(usdc), 1),
+            abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(rb))
+        );
+        _swap(_fair(address(rb), 100e18, address(usdc), 1));
+        (, uint128 units, uint64 cost) = _row(address(rb));
+        assertEq(units, 0);
+        assertEq(cost, 0);
+        assertEq(rb.balanceOf(d.eoa), 100e18);
+        assertEq(_spent(), 200e6);
+    }
+
+    // ─── Revoke ─────────────────────────────────────────────────────────
+
+    function testRevokeByAnyoneElseRefused() public {
+        address[3] memory callers = [ATTACKER, attester, d.eoa];
+        for (uint256 i; i < callers.length; ++i) {
+            vm.prank(callers[i]);
+            vm.expectRevert(SpotPolicy.NotRevoker.selector);
+            policy.revoke();
+        }
+        assertFalse(policy.revoked());
+    }
+
+    function testRevokeStopsEveryAccount() public {
+        DelegatedEOA memory d1 = d;
+        PassKey memory k1 = k;
+        d = _randomEIP7702DelegatedEOA();
+        k = _randomSecp256k1PassKey();
+        usdc.mint(d.eoa, 1_000e6);
+        _runRoot(d, _grantCalls(SpotPolicy.Period.Day, 250e6, address(policy)));
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+
+        vm.prank(REVOKER);
+        policy.revoke();
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.PolicyRevoked.selector)
+        );
+        d = d1;
+        k = k1;
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.PolicyRevoked.selector)
+        );
+    }
+
+    function testRevokedPolicyCanBeRemovedAndPasskeyWorks() public {
+        vm.prank(REVOKER);
+        policy.revoke();
+
+        ERC7821.Call[] memory c = _one(
+            _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+        );
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory data =
+            abi.encode(c, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(c, nonce))));
+        vm.expectRevert(SpotPolicy.PolicyRevoked.selector);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+
+        _runRoot(d, _one(_install(address(0), "")));
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
+
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(usdc), 0, abi.encodeWithSelector(0xa9059cbb, address(0xCAFE), 1e6)
+                )
+            )
+        );
+        assertEq(usdc.balanceOf(address(0xCAFE)), 1e6);
+    }
+
+    /// @dev Calls every function in the ABI from the revoker, an outsider and the account, with
+    /// zeroed arguments; none clears the flag.
+    function testRevokeIsOneWay() public {
+        vm.prank(REVOKER);
+        policy.revoke();
+        vm.prank(REVOKER);
+        policy.revoke();
+        assertTrue(policy.revoked());
+
+        string memory json = vm.readFile("out/SpotPolicy.sol/SpotPolicy.json");
+        string[] memory sigs = vm.parseJsonKeys(json, ".methodIdentifiers");
+        assertGt(sigs.length, 10);
+        address[3] memory callers = [REVOKER, ATTACKER, d.eoa];
+        for (uint256 i; i < sigs.length; ++i) {
+            bytes4 sel = bytes4(keccak256(bytes(sigs[i])));
+            for (uint256 j; j < callers.length; ++j) {
+                vm.prank(callers[j]);
+                (bool ok,) = address(policy).call(abi.encodePacked(sel, new bytes(512)));
+                ok;
+                assertTrue(policy.revoked(), sigs[i]);
+            }
+        }
+    }
+
+    /// @dev A new deployment with a new attester works while the old
+    /// one is revoked, and the old attester's signature fails there.
+    function testSecondDeploymentAfterRevoke() public {
+        (address att2, uint256 att2Key) = _randomSigner();
+        SpotPolicy p2 = new SpotPolicy(address(usdc), address(router), att2, REVOKER);
+        vm.prank(REVOKER);
+        policy.revoke();
+
+        policy = p2;
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k.keyHash,
+            address(p2),
+            SpotPolicy.declare.selector,
+            true
+        );
+        c[1] = _install(address(p2), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)));
+        _runRoot(d, c);
+
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(weth), 0.03e18),
+            _sel(SpotPolicy.BadAttestation.selector)
+        );
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.signerKey = att2Key;
+        _swap(a);
+        assertEq(p2.spentOf(d.eoa, k.keyHash), 100e6);
+    }
+
+    // ─── Fee path and nesting ───────────────────────────────────────────
+
+    /// @dev The agent fills its own intent and points the unsigned fee recipient at
+    /// itself. Before: it took the whole 250 USDC entry the swaps needed. Now: the fee cap.
+    /// With the paid fallback on, the agent can no longer name itself; what it can still do is
+    /// sign max fees on refused batches and burn the entry into our receiver.
+    function testFeePathCappedAtFeeEntry() public {
+        _grantPaidFallback();
+        ERC7821.Call[] memory refused = new ERC7821.Call[](1);
+        refused[0].to = address(policy);
+
+        vm.prank(ATTACKER);
+        assertEq(
+            oc.execute(abi.encode(_agentIntent(refused, FEE_CAP, ATTACKER))),
+            SpotPolicy.FeeReceiverNotPinned.selector
+        );
+        vm.prank(ATTACKER);
+        assertEq(
+            oc.execute(abi.encode(_agentIntent(refused, FEE_CAP, address(0xBEEF)))),
+            SpotPolicy.FeeReceiverNotPinned.selector
+        );
+        assertEq(usdc.balanceOf(ATTACKER) + usdc.balanceOf(address(0xBEEF)), 0);
+
+        vm.prank(ATTACKER);
+        assertEq(
+            oc.execute(abi.encode(_agentIntent(refused, 250e6, RELAY_FEE))),
+            GuardedExecutor.ExceededSpendLimit.selector
+        );
+        assertEq(usdc.balanceOf(RELAY_FEE), 0);
+
+        vm.prank(ATTACKER);
+        oc.execute(abi.encode(_agentIntent(refused, FEE_CAP, RELAY_FEE)));
+        assertEq(usdc.balanceOf(RELAY_FEE), FEE_CAP);
+        vm.prank(ATTACKER);
+        assertEq(
+            oc.execute(abi.encode(_agentIntent(refused, 1, RELAY_FEE))),
+            GuardedExecutor.ExceededSpendLimit.selector
+        );
+        assertEq(usdc.balanceOf(RELAY_FEE), FEE_CAP);
+    }
+
+    /// @dev A fee in a token the key has no entry for is refused, even to the pin.
+    function testFeeInTokenWithoutEntryRefused() public {
+        _grantPaidFallback();
+        ERC7821.Call[] memory refused = new ERC7821.Call[](1);
+        refused[0].to = address(policy);
+        Orchestrator.Intent memory u = _agentIntent(refused, 0, RELAY_FEE);
+        u.paymentToken = address(weth);
+        u.paymentAmount = 1e18;
+        u.paymentMaxAmount = 1e18;
+        u.signature = _sig(k, u);
+        vm.prank(ATTACKER);
+        assertEq(oc.execute(abi.encode(u)), GuardedExecutor.NoSpendPermissions.selector);
+        assertEq(weth.balanceOf(RELAY_FEE), 0);
+    }
+
+    /// @dev A fair swap through the orchestrator: the fee counts on the account's entry, the
+    /// swap only on the policy's limit.
+    function testSwapThroughIntentCountsFeeAndSwapApart() public {
+        _grantPaidFallback();
+        Orchestrator.Intent memory u = _agentIntent(
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), 1e6, RELAY_FEE
+        );
+        assertEq(oc.execute(abi.encode(u)), 0);
+        assertEq(_spent(), 100e6);
+        GuardedExecutor.SpendInfo[] memory infos =
+            GuardedExecutor(payable(d.eoa)).spendInfos(k.keyHash);
+        assertEq(infos[0].token, address(usdc));
+        assertEq(infos[0].currentSpent, 1e6);
+        assertEq(usdc.balanceOf(RELAY_FEE), 1e6);
+    }
+
+    /// @dev A pinned receiver without a fee entry pays nothing: the entry is the bound.
+    function testPinnedReceiverWithoutEntryRefused() public {
+        pin = RELAY_FEE;
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+            )
+        );
+        Orchestrator.Intent memory u = _agentIntent(
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), 1e6, RELAY_FEE
+        );
+        assertEq(oc.execute(abi.encode(u)), GuardedExecutor.NoSpendPermissions.selector);
+        assertEq(usdc.balanceOf(RELAY_FEE), 0);
+    }
+
+    // ─── Zero fee allowance, the default grant (owner's ruling 2026-12-07) ──
+
+    /// @dev The main path: our relay sponsors, so the intent carries no payment and the
+    /// orchestrator never calls pay. The key has no account spend entry at all.
+    function testZeroAllowanceSwapThroughIntentNoFee() public {
+        assertEq(GuardedExecutor(payable(d.eoa)).spendInfos(k.keyHash).length, 0);
+        Orchestrator.Intent memory u = _agentIntent(
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), 0, address(0)
+        );
+        uint256 before = usdc.balanceOf(d.eoa);
+        assertEq(oc.execute(abi.encode(u)), 0);
+        assertEq(weth.balanceOf(d.eoa), 10e18 + 0.03e18);
+        assertEq(before - usdc.balanceOf(d.eoa), 100e6);
+        assertEq(_spent(), 100e6);
+    }
+
+    /// @dev A self-submitting agent pays gas from its own wallet and calls the account
+    /// directly with the key's signature: no fee path exists.
+    function testZeroAllowanceSwapSignedDirect() public {
+        assertEq(GuardedExecutor(payable(d.eoa)).spendInfos(k.keyHash).length, 0);
+        vm.prank(ATTACKER);
+        _runAgent(_swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)));
+        assertEq(weth.balanceOf(d.eoa), 10e18 + 0.03e18);
+        assertEq(_spent(), 100e6);
+    }
+
+    /// @dev With no entry, any nonzero fee in any token is refused, so a filler who swaps
+    /// the unsigned recipient takes nothing, with or without a swap in the batch.
+    function testZeroAllowanceAnyFeeRefused() public {
+        ERC7821.Call[] memory refused = new ERC7821.Call[](1);
+        refused[0].to = address(policy);
+        vm.prank(ATTACKER);
+        assertEq(
+            oc.execute(abi.encode(_agentIntent(refused, 1, ATTACKER))),
+            SpotPolicy.FeeReceiverNotPinned.selector
+        );
+        Orchestrator.Intent memory u = _agentIntent(
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), 1e6, RELAY_FEE
+        );
+        vm.prank(ATTACKER);
+        assertEq(oc.execute(abi.encode(u)), SpotPolicy.FeeReceiverNotPinned.selector);
+        assertEq(usdc.balanceOf(ATTACKER), 0);
+        assertEq(weth.balanceOf(d.eoa), 10e18);
+        assertEq(_spent(), 0);
+    }
+
+    /// @dev The route sends the output away and its target runs an honest inner swap
+    /// that meets the outer minimum. Before: it went through. Now: the inner batch is refused.
+    function testNestedBatchRefused() public {
+        MockPaymentToken link = new MockPaymentToken();
+        link.mint(d.eoa, 10e18);
+        RouteTarget inner = new RouteTarget();
+        SwapArgs memory b = _fair(address(link), 10e18, address(usdc), 100e6);
+        uint256 nonce = d.d.getNonce(0);
+        inner.arm(
+            d.eoa,
+            abi.encodeCall(
+                ERC7821.execute,
+                (_ERC7821_BATCH_EXECUTION_MODE, _signedByAgent(_swapCalls(b), nonce + 1))
+            )
+        );
+        SwapArgs memory a = _fair(address(weth), 0.03e18, address(usdc), 100e6);
+        a.payTo = ATTACKER;
+        a.target = address(inner);
+        _swapReverts(a, _sel(GuardedExecutor.PolicyForbidden.selector));
+    }
+
+    /// @dev A fee cannot be taken by an intent submitted from inside a hooked batch.
+    function testNestedPayRefused() public {
+        _grantPaidFallback();
+        ERC7821.Call[] memory refused = new ERC7821.Call[](1);
+        refused[0].to = address(policy);
+        Orchestrator.Intent memory u = _agentIntent(refused, 1e6, RELAY_FEE);
+        // The outer batch uses the current nonce, the inner intent the next one.
+        u.nonce = d.d.getNonce(0) + 1;
+        u.signature = _sig(k, u);
+        RouteTarget inner = new RouteTarget();
+        inner.arm(address(oc), abi.encodeWithSignature("execute(bytes)", abi.encode(u)));
+
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.target = address(inner);
+        _swap(a);
+
+        assertEq(usdc.balanceOf(RELAY_FEE), 0);
+        assertEq(weth.balanceOf(d.eoa), 10e18 + 0.03e18);
+    }
+
+    /// @dev Two hooked batches of one key in one orchestrator transaction, the
+    /// first failing in `postCheck`; the lock does not leak into the second.
+    function testTwoHookedIntentsInOneTransaction() public {
+        SwapArgs memory away = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        away.payTo = ATTACKER;
+        Orchestrator.Intent memory u1 = _agentIntent(_swapCalls(away), 0, address(oc));
+        Orchestrator.Intent memory u2 = _agentIntent(
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), 0, address(oc)
+        );
+        u2.nonce = u1.nonce + 1;
+        u2.signature = _sig(k, u2);
+        bytes[] memory both = new bytes[](2);
+        both[0] = abi.encode(u1);
+        both[1] = abi.encode(u2);
+
+        bytes4[] memory errs = oc.execute(both);
+
+        assertEq(errs[0], SpotPolicy.BelowMinOut.selector);
+        assertEq(errs[1], bytes4(0));
+        assertEq(weth.balanceOf(d.eoa), 10e18 + 0.03e18);
+        assertEq(_spent(), 100e6);
+    }
+
+    /// @dev A second session key with a wildcard scope writes the agent key's rows.
+    /// Before: `configure` took it and the agent swapped 1,000 USDC on a 250 limit.
+    function testOtherKeyCannotWriteRows() public {
+        PassKey memory k2 = _authorizeWildcardKey();
+        ERC7821.Call memory c;
+        c.to = address(policy);
+        c.data = abi.encodeCall(
+            SpotPolicy.onInstall,
+            (k.keyHash, _init(SpotPolicy.Period.Day, type(uint256).max, false, address(pepe)))
+        );
+        _keyReverts(k2, _one(c), _sel(SpotPolicy.NotAdmin.selector));
+    }
+
+    /// @dev The same key given a call scope on `setPolicy` cannot install either.
+    function testNonAdminSetPolicyRefused() public {
+        PassKey memory k2 = _authorizeWildcardKey();
+        ERC7821.Call[] memory scope = new ERC7821.Call[](1);
+        scope[0].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector,
+            k2.keyHash,
+            d.eoa,
+            GuardedExecutor.setPolicy.selector,
+            true
+        );
+        _runRoot(d, scope);
+
+        ERC7821.Call[] memory c = _one(
+            _install(address(policy), _init(SpotPolicy.Period.Day, 1e30, false, address(pepe)))
+        );
+        c[0].to = d.eoa;
+        _keyReverts(k2, c, _sel(SpotPolicy.NotAdmin.selector));
+    }
+
+    /// @dev A re-grant as an allowlist of WETH. Before: the old blacklist row for PEPE
+    /// read as allowed. Now: the install starts a new epoch with only WETH listed.
+    function testRegrantStartsFromEmptyRows() public {
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, true, address(weth)))
+            )
+        );
+        _swapReverts(
+            _fair(address(usdc), 100e6, address(pepe), 1e18),
+            abi.encodeWithSelector(SpotPolicy.TokenNotAllowed.selector, address(pepe))
+        );
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+    }
+
+    /// @dev A re-grant (passkey only) starts the period count from zero.
+    function testRegrantResetsSpent() public {
+        _swap(_fair(address(usdc), 200e6, address(weth), 0.06e18));
+        assertEq(_spent(), 200e6);
+        _runRoot(d, _reconfigure(SpotPolicy.Period.Day, 250e6));
+        assertEq(_spent(), 0);
+        _swap(_fair(address(usdc), 200e6, address(weth), 0.06e18));
+        assertEq(_spent(), 200e6);
+    }
+
+    /// @dev An ERC-721 fits the swap shape. Before: token 7 went to the router, and the
+    /// account's approval reset approved token 0 to it. Now: refused in `preCheck`.
+    function testNftRefused() public {
+        MockNFT nft = new MockNFT();
+        nft.mint(d.eoa, 0);
+        nft.mint(d.eoa, 7);
+        _swapReverts(
+            _fair(address(nft), 7, address(usdc), 100e6),
+            abi.encodeWithSelector(SpotPolicy.TokenNotAllowed.selector, address(nft))
+        );
+        assertEq(nft.ownerOf(7), d.eoa);
+    }
+
+    /// @dev A token out that lies about balances; the limit still counts the USDC paid.
+    function testLyingTokenOutCountsUsdcPaid() public {
+        LiarToken liar = new LiarToken();
+        _swap(_fair(address(usdc), 100e6, address(liar), 1e18));
+        assertEq(_spent(), 100e6);
+        assertEq(usdc.balanceOf(d.eoa), 10_000e6 - 100e6);
+    }
+
+    /// @dev A policy returning 4 KB, and one burning all gas. The agent's batch fails,
+    /// the passkey still acts, and the policy can be removed.
+    function testBrokenPolicyCannotBlockThePasskey() public {
+        _griefCase(new GriefPolicy(false), GuardedExecutor.PolicyForbidden.selector);
+        _griefCase(new GriefPolicy(true), bytes4(0));
+    }
+
+    function _griefCase(GriefPolicy bad, bytes4 err) internal {
+        _runRoot(d, _one(_install(address(bad), "")));
+        ERC7821.Call[] memory c = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
+        bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+        if (err == bytes4(0)) vm.expectRevert();
+        else vm.expectRevert(err);
+        d.d.execute{gas: 30_000_000}(_ERC7821_BATCH_EXECUTION_MODE, data);
+
+        _runRoot(d, _one(_transferCall(address(usdc), address(0xb0b), 1)));
+        assertEq(usdc.balanceOf(address(0xb0b)), err == bytes4(0) ? 2 : 1);
+        _runRoot(d, _one(_install(address(0), "")));
+        assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
+        _runRoot(
+            d,
+            _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)))
+            )
+        );
+    }
+
+    /// @dev A batch that reverts after `preCheck` leaves the count and the attestation
+    /// unused.
+    function testRevertedBatchCountsNothing() public {
+        SwapArgs memory a = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        a.payTo = ATTACKER;
+        _swapReverts(a, _sel(SpotPolicy.BelowMinOut.selector));
+        assertEq(_spent(), 0);
+        assertEq(policy.sequence(d.eoa, k.keyHash), 0);
+        // The same quote still works, since the sequence did not move.
+        a.payTo = d.eoa;
+        _swap(a);
+    }
+
+    /// @dev The cost of the sequence number: a quote dies if another swap by the key lands first.
+    function testQuoteDiesWhenAnotherSwapLandsFirst() public {
+        ERC7821.Call[] memory first =
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        ERC7821.Call[] memory second =
+            _swapCalls(_fair(address(usdc), 50e6, address(weth), 0.015e18));
+        _runAgent(second);
+        _agentReverts(first, _sel(SpotPolicy.BadAttestation.selector));
+    }
+
+    function _authorizeWildcardKey() internal returns (PassKey memory k2) {
+        k2 = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k2.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, k2.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        _runRoot(d, g);
+    }
+
+    function _keyReverts(PassKey memory key, ERC7821.Call[] memory c, bytes memory err) internal {
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory sig = _sig(key, d.d.computeDigest(c, nonce));
+        bytes memory data = abi.encode(c, abi.encodePacked(nonce, sig));
+        vm.expectRevert(err);
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+    }
+
+    function _agentIntent(ERC7821.Call[] memory calls, uint256 fee, address recipient)
+        internal
+        view
+        returns (Orchestrator.Intent memory u)
+    {
+        u.eoa = d.eoa;
+        u.nonce = d.d.getNonce(0);
+        u.executionData = abi.encode(calls);
+        u.paymentToken = address(usdc);
+        u.paymentAmount = fee;
+        u.paymentMaxAmount = fee;
+        u.paymentRecipient = recipient;
+        u.combinedGas = 10_000_000;
+        u.signature = _sig(k, u);
+    }
+
+    // ─── Upgrade and grant in one bundle ────────────────────────────────
+
+    function testUpgradeAndSetPolicyInOneBundle() public {
+        address oldImpl = address(new UpstreamIthacaAccount(address(oc)));
+        address oldProxy = LibEIP7702.deployProxy(oldImpl, address(this));
+        DelegatedEOA memory old;
+        (old.eoa, old.privateKey) = _randomUniqueSigner();
+        vm.etch(old.eoa, abi.encodePacked(hex"ef0100", oldProxy));
+        old.d = MockAccount(payable(old.eoa));
+        d = old;
+        usdc.mint(d.eoa, 1_000e6);
+
+        ERC7821.Call[] memory grant = _grantCalls(SpotPolicy.Period.Day, 250e6, address(policy));
+        ERC7821.Call[] memory c = new ERC7821.Call[](grant.length + 1);
+        c[0].data = abi.encodeWithSignature("upgradeProxyAccount(address)", accountImplementation);
+        for (uint256 i; i < grant.length; ++i) {
+            c[i + 1] = grant[i];
+        }
+        _runRoot(d, c);
+
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        assertEq(weth.balanceOf(d.eoa), 0.03e18);
+
+        SwapArgs memory away = _fair(address(usdc), 100e6, address(weth), 0.03e18);
+        away.payTo = ATTACKER;
+        _swapReverts(away, _sel(SpotPolicy.BelowMinOut.selector));
+    }
+}

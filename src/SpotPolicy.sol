@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.23;
+
+import {ERC7821} from "solady/accounts/ERC7821.sol";
+import {ECDSA} from "solady/utils/ECDSA.sol";
+import {DateTimeLib} from "solady/utils/DateTimeLib.sol";
+import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
+import {SafeCastLib} from "solady/utils/SafeCastLib.sol";
+import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
+import {LibBytes} from "solady/utils/LibBytes.sol";
+import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
+import {IPolicyHook} from "./interfaces/IPolicyHook.sol";
+import {IthacaAccount} from "./IthacaAccount.sol";
+
+/// @title SpotPolicy
+/// @notice A session key's swaps: one token in, one out, USDC on exactly one side, through one
+/// pinned router, at no worse than an attested minimum out, inside a USDC limit per day or month.
+/// USDC, the router and the attester are fixed per deployment. Each (account, key) has one packed
+/// slot; list rows are keyed by the install epoch, so a re-grant starts from empty rows. Rows are
+/// written only by `onInstall`, which needs an admin key in the account's context.
+/// Immutable, no owner.
+contract SpotPolicy is IPolicyHook {
+    enum Period {
+        Day,
+        Month
+    }
+
+    /// @dev One slot. USDC amounts fit 64 bits (1.8e13 USDC at 6 decimals).
+    struct State {
+        uint64 limit;
+        Period period;
+        /// @dev True: only listed tokens. False: any token except listed ones (a blacklist).
+        bool listIsAllow;
+        bool installed;
+        uint32 epoch;
+        /// @dev Signed into every attestation and moved by each swap, so a quote is used once.
+        /// It survives re-installs, so an old quote never matches again.
+        uint32 sequence;
+        uint40 periodStart;
+        uint64 spent;
+    }
+
+    /// @dev A holding the user hands the agent at grant, signed by the passkey with the grant.
+    /// The grant commits to them as a Merkle root over
+    /// `keccak256(bytes.concat(keccak256(abi.encode(token, units, cost))))`, sorted pairs.
+    struct Holding {
+        address token;
+        uint128 units;
+        uint64 cost;
+    }
+
+    /// @dev One slot per token. `units` and `cost` are the book: what the agent may sell and
+    /// what it cost in USDC. `seen` keeps the slot non-zero once a row has held units, so a
+    /// later write is never a fresh one. `claimed` is set once the handed-over leaf for the
+    /// token entered the row, apart from `seen` so a buy before the claim does not block it.
+    struct Row {
+        bool listed;
+        bool seen;
+        bool claimed;
+        uint128 units;
+        uint64 cost;
+    }
+
+    struct Swap {
+        address tokenIn;
+        uint256 amountIn;
+        address tokenOut;
+        uint256 minOut;
+        uint256 expiry;
+        bytes signature;
+        /// @dev `abi.encode(uint128 units, uint64 cost, bytes32[] proof)` for the token in, on
+        /// the first sell of a handed-over token; empty otherwise.
+        bytes claim;
+    }
+
+    error NotConfigured();
+    error NotAdmin();
+    error BadShape();
+    error TokenNotAllowed(address token);
+    error NotOneSideUsdc();
+    error BadAttestation();
+    error AttestationExpired();
+    error SpentTooMuch();
+    error BelowMinOut();
+    error OverLimit();
+    error FeeReceiverNotPinned();
+    error PolicyRevoked();
+    error NotInBook(address token);
+    error BadBookRow(address token);
+    error BadClaim(address token);
+    error AlreadyClaimed(address token);
+    error NotRevoker();
+
+    /// @dev Emitted when the revoker stops this deployment.
+    event Revoked();
+
+    bytes4 internal constant _APPROVE = 0x095ea7b3;
+    bytes4 internal constant _EXEC =
+        bytes4(keccak256("exec(address,address,uint256,address,bytes)"));
+
+    bytes4 internal constant _ERC721_INTERFACE = 0x80ac58cd;
+
+    address public immutable USDC;
+    address public immutable ROUTER;
+    address public immutable ATTESTER;
+    /// @dev A cold key whose only power is to stop this deployment for good.
+    address public immutable REVOKER;
+
+    bool public revoked;
+
+    mapping(address account => mapping(bytes32 keyHash => State)) public states;
+    mapping(
+        address account
+            => mapping(bytes32 keyHash => mapping(uint256 epoch => mapping(address token => Row)))
+    ) public rows;
+    /// @dev The grant's commitment to the holdings handed to the agent; zero hands over none.
+    mapping(address account => mapping(bytes32 keyHash => mapping(uint256 epoch => bytes32))) public
+        roots;
+    /// @dev The one address a fee may go to (our relay's fee receiver); zero refuses every fee.
+    mapping(address account => mapping(bytes32 keyHash => address)) public feeReceiver;
+
+    constructor(address usdc, address router, address attester, address revoker) {
+        USDC = usdc;
+        ROUTER = router;
+        ATTESTER = attester;
+        REVOKER = revoker;
+    }
+
+    /// @dev One way: no function clears the flag. A leaked attester is stopped here; a
+    /// replacement is a new deployment the passkey opts into.
+    function revoke() external {
+        if (msg.sender != REVOKER) revert NotRevoker();
+        revoked = true;
+        emit Revoked();
+    }
+
+    /// @dev `initData` is `abi.encode(Period, uint64 limit, bool listIsAllow,
+    /// address feeReceiver, address[] listed, bytes32 holdingsRoot)`. The root commits to what
+    /// the agent may sell of the user's holdings (all, some or none, the user's choice); each
+    /// leaf enters the book on the first sell of its token.
+    function onInstall(bytes32 keyHash, bytes calldata initData) external {
+        if (revoked) revert PolicyRevoked();
+        _requireAdminContext();
+        (
+            Period period,
+            uint64 limit,
+            bool listIsAllow,
+            address receiver,
+            address[] memory tokens,
+            bytes32 root
+        ) = abi.decode(initData, (Period, uint64, bool, address, address[], bytes32));
+        feeReceiver[msg.sender][keyHash] = receiver;
+        State storage st = states[msg.sender][keyHash];
+        uint32 e = st.epoch + 1;
+        states[msg.sender][keyHash] = State(limit, period, listIsAllow, true, e, st.sequence, 0, 0);
+        mapping(address => Row) storage r = rows[msg.sender][keyHash][e];
+        for (uint256 i; i < tokens.length; ++i) {
+            r[tokens[i]].listed = true;
+        }
+        if (root != bytes32(0)) roots[msg.sender][keyHash][e] = root;
+    }
+
+    /// @dev Returns what the agent of `keyHash` may sell of `token` and what it cost in USDC,
+    /// under the current grant. A handed-over holding counts once its leaf is claimed.
+    function bookOf(address account, bytes32 keyHash, address token)
+        external
+        view
+        returns (uint128 units, uint64 cost)
+    {
+        Row memory r = rows[account][keyHash][states[account][keyHash].epoch][token];
+        return (r.units, r.cost);
+    }
+
+    /// @dev The amount is bounded by the account's spend entry for the token, not here.
+    function checkPay(bytes32 keyHash, address, uint256, address recipient) external view {
+        // A revoked deployment's refused batches must not keep paying fees either.
+        if (revoked) revert PolicyRevoked();
+        address pinned = feeReceiver[msg.sender][keyHash];
+        if (pinned == address(0) || recipient != pinned) revert FeeReceiverNotPinned();
+    }
+
+    /// @dev Called by the account when the policy is removed or replaced. Ends the grant: the
+    /// next install starts from empty rows and a new root.
+    function onUninstall(bytes32 keyHash) external {
+        _requireAdminContext();
+        State storage st = states[msg.sender][keyHash];
+        st.installed = false;
+        ++st.epoch;
+    }
+
+    /// @dev Returns the USDC counted against the limit in the period of the last swap.
+    function spentOf(address account, bytes32 keyHash) external view returns (uint256) {
+        return states[account][keyHash].spent;
+    }
+
+    /// @dev Returns the number the next attestation must sign.
+    function sequence(address account, bytes32 keyHash) external view returns (uint256) {
+        return states[account][keyHash].sequence;
+    }
+
+    /// @dev The first call of every batch. It does nothing when run; `preCheck` reads its
+    /// arguments as the batch's declaration (token out, minimum out, expiry, attestation). The
+    /// token in and the amount are the approve call's own target and amount.
+    function declare(address, uint256, uint256, bytes calldata) external pure {}
+
+    /// @dev Returns the digest the attester signs, as an Ethereum signed message, for one swap.
+    function attestationDigest(
+        address account,
+        bytes32 keyHash,
+        address tokenIn,
+        uint256 amountIn,
+        address tokenOut,
+        uint256 minOut,
+        uint256 expiry,
+        uint256 seq
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                account,
+                keyHash,
+                tokenIn,
+                amountIn,
+                tokenOut,
+                minOut,
+                expiry,
+                seq
+            )
+        );
+    }
+
+    /// @dev Refuses any batch but `declare`, `approve(ROUTER, amountIn)` and `ROUTER.exec`
+    /// over the same token and amount, with USDC on one side, a token the grant allows and a
+    /// valid attestation. Claims a handed-over leaf if one rides on the attestation. Returns the
+    /// swap and both balances for `postCheck`.
+    function preCheck(bytes32 keyHash, address, uint256, ERC7821.Call[] calldata calls)
+        external
+        returns (bytes memory)
+    {
+        if (revoked) revert PolicyRevoked();
+        State memory st = states[msg.sender][keyHash];
+        if (!st.installed) revert NotConfigured();
+        if (calls.length != 3) revert BadShape();
+
+        Swap memory s = _declared(calls[0]);
+        (s.tokenIn, s.amountIn) = _approved(calls[1]);
+        _checkExec(calls[2], s);
+        _checkTokens(keyHash, st, s);
+        _checkAttestation(keyHash, st.sequence, s);
+        if (s.claim.length != 0) _claim(keyHash, st.epoch, s);
+        states[msg.sender][keyHash].sequence = st.sequence + 1;
+
+        return abi.encode(
+            s.tokenIn,
+            s.amountIn,
+            s.tokenOut,
+            s.minOut,
+            SafeTransferLib.balanceOf(s.tokenIn, msg.sender),
+            SafeTransferLib.balanceOf(s.tokenOut, msg.sender)
+        );
+    }
+
+    /// @dev Measures the swap on the account's balances: at most `amountIn` paid, at least
+    /// `minOut` received by the account itself. Moves the book and counts the limit.
+    function postCheck(bytes32 keyHash, bytes calldata context) external {
+        (
+            address tokenIn,
+            uint256 amountIn,
+            address tokenOut,
+            uint256 minOut,
+            uint256 inBefore,
+            uint256 outBefore
+        ) = abi.decode(context, (address, uint256, address, uint256, uint256, uint256));
+
+        uint256 inAfter = SafeTransferLib.balanceOf(tokenIn, msg.sender);
+        uint256 outAfter = SafeTransferLib.balanceOf(tokenOut, msg.sender);
+        uint256 paid = inBefore > inAfter ? inBefore - inAfter : 0;
+        if (paid > amountIn) revert SpentTooMuch();
+        // The destination lock: the account itself must hold the output.
+        if (outAfter < outBefore + minOut) revert BelowMinOut();
+
+        if (tokenIn == USDC) _settle(keyHash, tokenOut, true, outAfter - outBefore, paid);
+        else _settle(keyHash, tokenIn, false, paid, outAfter - outBefore);
+    }
+
+    function _settle(bytes32 keyHash, address token, bool isBuy, uint256 units, uint256 usdc)
+        internal
+    {
+        State storage st = states[msg.sender][keyHash];
+        _count(st, _moveBook(rows[msg.sender][keyHash][st.epoch], token, isBuy, units, usdc));
+    }
+
+    /// @dev Moves the token's row by measured amounts and returns what the limit counts: the
+    /// USDC paid on a buy; on a sell the larger of the USDC received and the book cost of the
+    /// units sold, so a dumped price still counts what the units cost.
+    function _moveBook(
+        mapping(address => Row) storage book,
+        address token,
+        bool isBuy,
+        uint256 units,
+        uint256 usdc
+    ) internal returns (uint256) {
+        Row memory r = book[token];
+        if (isBuy) {
+            book[token] = Row(
+                r.listed,
+                true,
+                r.claimed,
+                SafeCastLib.toUint128(r.units + units),
+                SafeCastLib.toUint64(r.cost + usdc)
+            );
+            return usdc;
+        }
+        if (units > r.units) revert NotInBook(token);
+        if (units == 0) return usdc;
+        // Rounded up, so dust sells never count less than one sell of their sum.
+        uint256 share = FixedPointMathLib.fullMulDivUp(r.cost, units, r.units);
+        book[token] = Row(
+            r.listed,
+            true,
+            r.claimed,
+            SafeCastLib.toUint128(r.units - units),
+            SafeCastLib.toUint64(r.cost - share)
+        );
+        return usdc > share ? usdc : share;
+    }
+
+    /// @dev Returns the start of the day (UTC) or calendar month holding `timestamp`.
+    function periodStart(Period period, uint256 timestamp) public pure returns (uint256) {
+        if (period == Period.Day) return timestamp - (timestamp % 1 days);
+        (uint256 year, uint256 month,) = DateTimeLib.timestampToDate(timestamp);
+        return DateTimeLib.dateToTimestamp(year, month, 1);
+    }
+
+    function _declared(ERC7821.Call calldata c) internal view returns (Swap memory s) {
+        if (c.to != address(this) || c.value != 0 || bytes4(c.data) != this.declare.selector) {
+            revert BadShape();
+        }
+        (s.tokenOut, s.minOut, s.expiry, s.signature) =
+            abi.decode(c.data[4:], (address, uint256, uint256, bytes));
+        // A claim rides after the 65-byte attestation, so a swap without one pays no bytes.
+        if (s.signature.length > 65) {
+            s.claim = LibBytes.slice(s.signature, 65);
+            s.signature = LibBytes.truncate(s.signature, 65);
+        }
+    }
+
+    /// @dev Moves a handed-over leaf into the token's row, once. It adds to what a buy may
+    /// already have put there, so bought and handed-over units both count, never twice.
+    function _claim(bytes32 keyHash, uint32 epoch, Swap memory s) internal {
+        (uint128 units, uint64 cost, bytes32[] memory proof) =
+            abi.decode(s.claim, (uint128, uint64, bytes32[]));
+        address token = s.tokenIn;
+        // Units at no cost would sell uncounted; USDC is the unit of account, not a holding.
+        if (token == USDC || (units != 0 && cost == 0)) revert BadBookRow(token);
+        Row memory r = rows[msg.sender][keyHash][epoch][token];
+        if (r.claimed) revert AlreadyClaimed(token);
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(token, units, cost))));
+        // The root is per account, key and epoch, so another grant's leaf never verifies here.
+        if (!MerkleProofLib.verify(proof, roots[msg.sender][keyHash][epoch], leaf)) {
+            revert BadClaim(token);
+        }
+        rows[msg.sender][keyHash][epoch][token] = Row(
+            r.listed,
+            true,
+            true,
+            SafeCastLib.toUint128(uint256(r.units) + units),
+            SafeCastLib.toUint64(uint256(r.cost) + cost)
+        );
+    }
+
+    /// @dev `approve(router, amount)`: its target is the token in, its amount the amount in.
+    function _approved(ERC7821.Call calldata c)
+        internal
+        view
+        returns (address token, uint256 amount)
+    {
+        if (c.value != 0 || bytes4(c.data) != _APPROVE) revert BadShape();
+        address spender;
+        (spender, amount) = abi.decode(c.data[4:], (address, uint256));
+        if (spender != ROUTER) revert BadShape();
+        token = c.to;
+    }
+
+    /// @dev The pinned router's `exec`, pulling `amountIn` of the token in and nothing else.
+    function _checkExec(ERC7821.Call calldata c, Swap memory s) internal view {
+        if (c.to != ROUTER || c.value != 0 || bytes4(c.data) != _EXEC) revert BadShape();
+        (, address token, uint256 amount,,) =
+            abi.decode(c.data[4:], (address, address, uint256, address, bytes));
+        if (token != s.tokenIn || amount != s.amountIn) revert BadShape();
+    }
+
+    function _checkTokens(bytes32 keyHash, State memory st, Swap memory s) internal view {
+        if ((s.tokenIn == USDC) == (s.tokenOut == USDC)) revert NotOneSideUsdc();
+        address other = s.tokenIn == USDC ? s.tokenOut : s.tokenIn;
+        if (rows[msg.sender][keyHash][st.epoch][other].listed != st.listIsAllow) {
+            revert TokenNotAllowed(other);
+        }
+        // An ERC-721 shares `approve` and `transferFrom` with ERC-20, so it fits the swap shape.
+        if (_isERC721(other)) revert TokenNotAllowed(other);
+    }
+
+    function _isERC721(address token) internal view returns (bool) {
+        (bool ok, bytes memory r) =
+            token.staticcall{gas: 30_000}(abi.encodeWithSelector(0x01ffc9a7, _ERC721_INTERFACE));
+        return ok && r.length >= 32 && abi.decode(r, (uint256)) == 1;
+    }
+
+    /// @dev The EOA's own key (zero) or a super admin key must be the one running the batch.
+    function _requireAdminContext() internal view {
+        bytes32 k = IthacaAccount(payable(msg.sender)).getContextKeyHash();
+        if (k == bytes32(0)) return;
+        if (!IthacaAccount(payable(msg.sender)).getKey(k).isSuperAdmin) revert NotAdmin();
+    }
+
+    function _checkAttestation(bytes32 keyHash, uint256 seq, Swap memory s) internal view {
+        if (block.timestamp > s.expiry) revert AttestationExpired();
+        bytes32 digest = attestationDigest(
+            msg.sender, keyHash, s.tokenIn, s.amountIn, s.tokenOut, s.minOut, s.expiry, seq
+        );
+        address signer = ECDSA.tryRecover(ECDSA.toEthSignedMessageHash(digest), s.signature);
+        if (signer == address(0) || signer != ATTESTER) revert BadAttestation();
+    }
+
+    function _count(State storage st, uint256 usdc) internal {
+        uint256 start = periodStart(st.period, block.timestamp);
+        uint256 total = (st.periodStart < start ? 0 : st.spent) + usdc;
+        if (total > st.limit) revert OverLimit();
+        st.periodStart = SafeCastLib.toUint40(start);
+        st.spent = SafeCastLib.toUint64(total);
+    }
+}

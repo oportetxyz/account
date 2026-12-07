@@ -12,7 +12,9 @@ cbor_metadata = false
 optimizer = true
 optimizer_runs = 200
 fs_permissions = [
-    { access = "read-write", path = "deploy/config.toml" }
+    { access = "read-write", path = "deploy/config.toml" },
+    # why: SpotPolicy's revoke test reads the built ABI to call every function.
+    { access = "read", path = "./out" }
 ]
 
 [fmt]

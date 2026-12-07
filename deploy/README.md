@@ -9,6 +9,7 @@ We use a single TOML config for fast and easy scripting.
 2. **`ConfigureLayerZeroSettler.s.sol`** - Configure LayerZero for interop
 3. **`FundSigners.s.sol`** - Fund signers and set them as gas wallets
 4. **`FundSimpleFunder.s.sol`** - Fund the SimpleFunder contract with ETH or tokens
+5. **`DeploySpotPolicy.s.sol`** - Deploy a SpotPolicy from the chain's `spot_usdc`, `spot_router`, `spot_attester` and `spot_revoker` (not in config.toml yet)
 
 All scripts read from `deploy/config.toml` for unified configuration management.
 
