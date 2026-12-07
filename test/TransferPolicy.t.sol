@@ -74,6 +74,28 @@ contract Puller {
     }
 }
 
+/// @dev A storage-slot proxy, the shape of USDC's FiatTokenProxy, whose every call costs a
+/// delegatecall and a cold slot more than a plain token's.
+contract SlotProxy {
+    bytes32 constant SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
+    constructor(address impl) {
+        assembly {
+            sstore(SLOT, impl)
+        }
+    }
+
+    fallback() external payable {
+        assembly {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), sload(SLOT), 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(ok) { revert(0, returndatasize()) }
+            return(0, returndatasize())
+        }
+    }
+}
+
 contract TransferPolicyTest is BaseTest {
     struct L {
         address a;
@@ -1428,7 +1450,8 @@ contract TransferPolicyTest is BaseTest {
         }
     }
 
-    /// @dev 200 do not fit one hooked batch (52 at most), so four batches of 50.
+    /// @dev 200 do not fit one hooked batch (45 USDC sends at most), so four batches of 50 of
+    /// a plain token.
     function testGasNative200() public {
         _gasSetUp();
         _runAgent(_batch(_withToken(_usdcTo(0x200000, 0, 1, 1e6), address(usdc))));
@@ -1506,6 +1529,35 @@ contract TransferPolicyTest is BaseTest {
             else hi = mid - 1;
         }
         return lo;
+    }
+
+    /// @dev Whether a fresh drop of `n` rows of `token` runs, its rate unclaimed; state is
+    /// rolled back.
+    function _dropRuns(address token, uint256 n) internal returns (bool ok) {
+        address[] memory to = new address[](n);
+        uint256[] memory a = new uint256[](n);
+        for (uint256 i; i < n; ++i) {
+            to[i] = _who(0x700000, i);
+            a[i] = token == NATIVE ? 0.0001 ether : 1e6;
+        }
+        uint256 snap = vm.snapshotState();
+        _approveList(to, a, token);
+        (ok,) = _tries(_dropCalls(token, to, a));
+        vm.revertToState(snap);
+    }
+
+    /// @dev The ceilings the natspec states, 45 sends and 200 drop rows in one hooked batch,
+    /// hold for USDC behind its proxy, the dearest token to read. (Audit round 2, A5 lane,
+    /// `testA5MaxSendsAndRowsBehindProxy`: 48 sends and about 211 rows measured.) Run with
+    /// --isolate for the real margin; without it warm slots let more through.
+    function testCeilingsHoldBehindAProxiedToken() public {
+        usdc = MockPaymentToken(address(new SlotProxy(address(new MockPaymentToken()))));
+        _gasSetUp();
+        uint256 sends = _maxN(1, 80);
+        console2.log("max sends, proxied token", sends);
+        assertGe(sends, 45);
+        assertTrue(_dropRuns(address(usdc), 200));
+        assertTrue(_dropRuns(NATIVE, 200));
     }
 
     function _approveList(address[] memory to, uint256[] memory amounts, address token) internal {
