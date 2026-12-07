@@ -2,6 +2,7 @@
 pragma solidity ^0.8.4;
 
 import "./Base.t.sol";
+import {console2} from "forge-std/console2.sol";
 import {ECDSA} from "solady/utils/ECDSA.sol";
 import {SafeCastLib} from "solady/utils/SafeCastLib.sol";
 import {SpotPolicy} from "../src/SpotPolicy.sol";
@@ -1365,5 +1366,443 @@ contract SpotPolicyTest is BaseTest {
         SwapArgs memory away = _fair(address(usdc), 100e6, address(weth), 0.03e18);
         away.payTo = ATTACKER;
         _swapReverts(away, _sel(SpotPolicy.BelowMinOut.selector));
+    }
+
+    // ─── Gas (run with --isolate: each top-level call is its own transaction) ──
+
+    /// @dev Measurements 1 and 3: hooked swaps, first ever and later, and a new period.
+    function testGasHookedSwaps() public {
+        console2.log("hooked, first swap ever", _hookedSwapGas());
+        console2.log("hooked, second swap same period", _hookedSwapGas());
+        vm.warp(T0 + 1 days + 1 hours);
+        console2.log("hooked, first swap of next period", _hookedSwapGas());
+        console2.log("hooked, second swap of next period", _hookedSwapGas());
+    }
+
+    /// @dev Section 8 measurement: a token the key never held, bought for the first time,
+    /// bought again, then sold, by the hooked key; and the same calls by a plain key with spend
+    /// entries for both tokens.
+    function testGasBook() public {
+        MockPaymentToken link = new MockPaymentToken();
+        // Warm-up, so the first buy below is a new token and not also the key's first swap.
+        _hookedGas(address(usdc), 10e6, address(weth), 0.003e18);
+        console2.log(
+            "hooked, first buy of a new token",
+            _hookedGas(address(usdc), 100e6, address(link), 10e18)
+        );
+        console2.log("hooked, later buy", _hookedGas(address(usdc), 100e6, address(link), 10e18));
+        console2.log("hooked, sell", _hookedGas(address(link), 2e18, address(usdc), 20e6));
+        console2.log("hooked, sell again", _hookedGas(address(link), 2e18, address(usdc), 20e6));
+        _regrantKeepingLink(address(link));
+        console2.log(
+            "hooked, sell the rest", _hookedGas(address(link), 16e18, address(usdc), 160e6)
+        );
+        console2.log(
+            "hooked, re-buy after zero", _hookedGas(address(usdc), 100e6, address(link), 10e18)
+        );
+
+        MockPaymentToken lnk2 = new MockPaymentToken();
+        PassKey memory plain = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory grant = new ERC7821.Call[](4);
+        grant[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, plain.k);
+        grant[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, plain.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        grant[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            1_000e6
+        );
+        grant[3].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(lnk2),
+            GuardedExecutor.SpendPeriod.Day,
+            1_000e18
+        );
+        _runRoot(d, grant);
+        _plainGas(plain, address(usdc), 10e6, address(weth), 0.003e18);
+        console2.log(
+            "plain, first buy of a new token",
+            _plainGas(plain, address(usdc), 100e6, address(lnk2), 10e18)
+        );
+        console2.log(
+            "plain, later buy", _plainGas(plain, address(usdc), 100e6, address(lnk2), 10e18)
+        );
+        console2.log("plain, sell", _plainGas(plain, address(lnk2), 2e18, address(usdc), 20e6));
+        console2.log(
+            "plain, sell again", _plainGas(plain, address(lnk2), 2e18, address(usdc), 20e6)
+        );
+    }
+
+    /// @dev Lifts the limit so the measured sells fit, and re-seeds the link row the key built.
+    function _regrantKeepingLink(address link) internal {
+        (, uint128 units, uint64 cost) = _row(link);
+        _regrant(1e12, link, units, cost);
+    }
+
+    /// @dev Grant gas with a holdings root over 0, 5 and 20 leaves: one root write at most.
+    function testGasGrantSeeds() public {
+        uint256[3] memory ns = [uint256(0), 5, 20];
+        for (uint256 j; j < ns.length; ++j) {
+            _seedN(ns[j]);
+            ERC7821.Call[] memory c = _one(
+                _install(address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe)))
+            );
+            uint256 nonce = d.d.getNonce(0);
+            bytes memory data =
+                abi.encode(c, abi.encodePacked(nonce, _sig(d, d.d.computeDigest(c, nonce))));
+            d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+            console2.log("grant, leaves in root", ns[j], vm.lastCallGas().gasTotalUsed);
+        }
+    }
+
+    /// @dev `n` holdings with WETH first, the rest fresh tokens.
+    function _seedN(uint256 n) internal {
+        delete seeds;
+        for (uint256 i; i < n; ++i) {
+            address t = i == 0 ? address(weth) : address(new MockPaymentToken());
+            seeds.push(SpotPolicy.Holding(t, i == 0 ? 10e18 : 1e18, i == 0 ? 33_333e6 : 1e6));
+        }
+    }
+
+    /// @dev First sell of a handed-over token, with its proof, for trees of 5, 20 and 100
+    /// leaves; then a later sell; against a plain key selling the same token.
+    function testGasClaimedSell() public {
+        // The router already holds WETH, so no case pays its first balance write.
+        weth.mint(address(router), 1);
+        uint256[3] memory ns = [uint256(5), 20, 100];
+        for (uint256 j; j < ns.length; ++j) {
+            _seedN(ns[j]);
+            _runRoot(
+                d,
+                _one(
+                    _install(
+                        address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe))
+                    )
+                )
+            );
+            ERC7821.Call[] memory c =
+                _swapCalls(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+            console2.log("leaves", ns[j]);
+            console2.log("  declare bytes", c[0].data.length, "non-zero", _nonZero(c[0].data));
+            bytes memory data = _signedByAgent(c, d.d.getNonce(0));
+            d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+            console2.log("  first sell, with claim", vm.lastCallGas().gasTotalUsed);
+            ERC7821.Call[] memory l =
+                _swapCalls(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+            console2.log("  later declare bytes", l[0].data.length, "non-zero", _nonZero(l[0].data));
+            data = _signedByAgent(l, d.d.getNonce(0));
+            d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+            console2.log("  later sell", vm.lastCallGas().gasTotalUsed);
+        }
+
+        PassKey memory plain = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory grant = new ERC7821.Call[](4);
+        grant[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, plain.k);
+        grant[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, plain.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        grant[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            1_000e6
+        );
+        grant[3].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(weth),
+            GuardedExecutor.SpendPeriod.Day,
+            1e18
+        );
+        _runRoot(d, grant);
+        console2.log(
+            "plain, first sell", _plainGas(plain, address(weth), 0.03e18, address(usdc), 100e6)
+        );
+        console2.log(
+            "plain, later sell", _plainGas(plain, address(weth), 0.03e18, address(usdc), 100e6)
+        );
+    }
+
+    function _hookedGas(address tIn, uint256 aIn, address tOut, uint256 out)
+        internal
+        returns (uint256)
+    {
+        bytes memory data = _signedByAgent(_swapCalls(_fair(tIn, aIn, tOut, out)), d.d.getNonce(0));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        return vm.lastCallGas().gasTotalUsed;
+    }
+
+    function _plainGas(PassKey memory key, address tIn, uint256 aIn, address tOut, uint256 out)
+        internal
+        returns (uint256)
+    {
+        ERC7821.Call[] memory hooked = _swapCalls(_fair(tIn, aIn, tOut, out));
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0] = hooked[1];
+        c[1] = hooked[2];
+        return _keyGas(key, c);
+    }
+
+    /// @dev Measurements 1 and 2: the same approve and exec by a key with spend entries and no
+    /// policy, and by a super admin key (no accounting at all).
+    function testGasPlainAndAdminKeys() public {
+        ERC7821.Call[] memory hooked =
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0] = hooked[1];
+        c[1] = hooked[2];
+
+        PassKey memory plain = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory grant = new ERC7821.Call[](4);
+        grant[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, plain.k);
+        grant[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, plain.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        grant[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            1_000e6
+        );
+        grant[3].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(weth),
+            GuardedExecutor.SpendPeriod.Day,
+            1e18
+        );
+        _runRoot(d, grant);
+        console2.log("plain key with spend entries, first", _keyGas(plain, c));
+        console2.log("plain key with spend entries, second", _keyGas(plain, c));
+
+        PassKey memory admin = _randomSecp256k1PassKey();
+        admin.k.isSuperAdmin = true;
+        _runRoot(
+            d,
+            _one(
+                ERC7821.Call(
+                    address(0), 0, abi.encodeWithSelector(IthacaAccount.authorize.selector, admin.k)
+                )
+            )
+        );
+        console2.log("super admin key, first", _keyGas(admin, c));
+        console2.log("super admin key, second", _keyGas(admin, c));
+    }
+
+    /// @dev Measurement 4: `preCheck` and `postCheck` alone, as the account calls them, with the
+    /// policy and both tokens cold, then warm, then with a proxied USDC (ERC-1967, as on Base).
+    function testGasHookCallsAlone() public {
+        _hookCallsGas("plain USDC");
+        _hookCallsGas("plain USDC, again");
+
+        MockPaymentToken proxied =
+            MockPaymentToken(LibClone.deployERC1967(address(new MockPaymentToken())));
+        proxied.mint(d.eoa, 10_000e6);
+        usdc = proxied;
+        policy = new SpotPolicy(address(proxied), address(router), attester, REVOKER);
+        vm.prank(d.eoa);
+        policy.onInstall(k.keyHash, _init(SpotPolicy.Period.Day, 250e6, false, address(pepe)));
+        _hookCallsGas("proxied USDC");
+    }
+
+    function _hookCallsGas(string memory label) internal {
+        ERC7821.Call[] memory c = _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        address implementation = address(
+            uint160(
+                uint256(
+                    vm.load(
+                        address(usdc),
+                        0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+                    )
+                )
+            )
+        );
+        vm.cool(address(policy));
+        vm.cool(address(usdc));
+        vm.cool(address(weth));
+        if (implementation != address(0)) vm.cool(implementation);
+        vm.prank(d.eoa);
+        bytes memory ctx = policy.preCheck(k.keyHash, address(oc), 0, c);
+        console2.log(label, "preCheck, cold", vm.lastCallGas().gasTotalUsed);
+        console2.log(label, "hookData bytes", ctx.length);
+
+        // The swap itself, then `postCheck` warm (as after a real swap) and cold.
+        vm.prank(d.eoa);
+        usdc.transfer(address(router), 100e6);
+        weth.mint(d.eoa, 0.03e18);
+        vm.prank(d.eoa);
+        policy.postCheck(k.keyHash, ctx);
+        console2.log(label, "postCheck, warm", vm.lastCallGas().gasTotalUsed);
+
+        ERC7821.Call[] memory c2 = _swapCalls(_fair(address(usdc), 1e6, address(weth), 0.0003e18));
+        vm.prank(d.eoa);
+        bytes memory ctx2 = policy.preCheck(k.keyHash, address(oc), 0, c2);
+        console2.log(label, "preCheck, warm", vm.lastCallGas().gasTotalUsed);
+        vm.prank(d.eoa);
+        usdc.transfer(address(router), 1e6);
+        weth.mint(d.eoa, 0.0003e18);
+        vm.cool(address(policy));
+        vm.cool(address(usdc));
+        vm.cool(address(weth));
+        if (implementation != address(0)) vm.cool(implementation);
+        vm.prank(d.eoa);
+        policy.postCheck(k.keyHash, ctx2);
+        console2.log(label, "postCheck, cold", vm.lastCallGas().gasTotalUsed);
+    }
+
+    /// @dev Measurement 8: bytes of the signed execution data with and without `declare`.
+    function testBytesOfDeclare() public {
+        ERC7821.Call[] memory hooked =
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        ERC7821.Call[] memory bare = new ERC7821.Call[](2);
+        bare[0] = hooked[1];
+        bare[1] = hooked[2];
+        bytes memory withDeclare = _signedByAgent(hooked, 0);
+        bytes memory without = _signedByAgent(bare, 0);
+        console2.log("declare call data bytes", hooked[0].data.length);
+        console2.log("declare call data non-zero bytes", _nonZero(hooked[0].data));
+        console2.log("execution data with declare", withDeclare.length);
+        console2.log("execution data without declare", without.length);
+        console2.log("non-zero with declare", _nonZero(withDeclare));
+        console2.log("non-zero without declare", _nonZero(without));
+    }
+
+    /// @dev Measurement for the paid fallback: a hooked swap through the orchestrator, sponsored
+    /// (no payment) against charged (1 USDC to the pinned receiver), each twice in one period.
+    function testGasChargedAgainstSponsored() public {
+        _grantPaidFallback();
+        console2.log("intent, sponsored, first", _intentSwapGas(0));
+        console2.log("intent, sponsored, second", _intentSwapGas(0));
+        console2.log("intent, charged, first fee", _intentSwapGas(1e6));
+        console2.log("intent, charged, second fee", _intentSwapGas(1e6));
+    }
+
+    /// @dev The policy's share of a charged `pay`, cold, as the account calls it (run without
+    /// --isolate so only the call is counted).
+    function testGasCheckPayAlone() public {
+        _grantPaidFallback();
+        vm.cool(address(policy));
+        vm.prank(d.eoa);
+        policy.checkPay(k.keyHash, address(usdc), 1e6, RELAY_FEE);
+        console2.log("checkPay cold", vm.lastCallGas().gasTotalUsed);
+    }
+
+    function _intentSwapGas(uint256 fee) internal returns (uint256) {
+        Orchestrator.Intent memory u = _agentIntent(
+            _swapCalls(_fair(address(usdc), 10e6, address(weth), 0.003e18)),
+            fee,
+            fee == 0 ? address(0) : RELAY_FEE
+        );
+        bytes memory data = abi.encode(u);
+        assertEq(oc.execute(data), 0);
+        return vm.lastCallGas().gasTotalUsed;
+    }
+
+    function _hookedSwapGas() internal returns (uint256) {
+        bytes memory data = _signedByAgent(
+            _swapCalls(_fair(address(usdc), 100e6, address(weth), 0.03e18)), d.d.getNonce(0)
+        );
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        return vm.lastCallGas().gasTotalUsed;
+    }
+
+    function _keyGas(PassKey memory key, ERC7821.Call[] memory c) internal returns (uint256) {
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory sig = _sig(key, d.d.computeDigest(c, nonce));
+        bytes memory data = abi.encode(c, abi.encodePacked(nonce, sig));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        return vm.lastCallGas().gasTotalUsed;
+    }
+
+    function _nonZero(bytes memory b) internal pure returns (uint256 n) {
+        for (uint256 i; i < b.length; ++i) {
+            if (b[i] != 0) ++n;
+        }
+    }
+
+    /// @dev Measurement 6: a super admin batch on the upstream implementation and the changed one.
+    function testGasAdminKeyOnUpstreamAgainstChanged() public {
+        address oldImpl = address(new UpstreamIthacaAccount(address(oc)));
+        address oldProxy = LibEIP7702.deployProxy(oldImpl, address(this));
+        DelegatedEOA memory old;
+        (old.eoa, old.privateKey) = _randomUniqueSigner();
+        vm.etch(old.eoa, abi.encodePacked(hex"ef0100", oldProxy));
+        old.d = MockAccount(payable(old.eoa));
+
+        console2.log("super admin batch, upstream", _adminBatchGas(old));
+        console2.log("super admin batch, changed", _adminBatchGas(_randomEIP7702DelegatedEOA()));
+    }
+
+    function _adminBatchGas(DelegatedEOA memory a) internal returns (uint256 used) {
+        PassKey memory admin = _randomSecp256k1PassKey();
+        admin.k.isSuperAdmin = true;
+        usdc.mint(a.eoa, 1_000e6);
+        ERC7821.Call[] memory grant = new ERC7821.Call[](1);
+        grant[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, admin.k);
+        _runRoot(a, grant);
+        address to = address(uint160(uint256(keccak256(abi.encode(a.eoa, "admin")))));
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0].to = address(usdc);
+        c[0].data = abi.encodeWithSelector(0xa9059cbb, to, uint256(1e6));
+        c[1].to = address(usdc);
+        c[1].data = abi.encodeWithSelector(0xa9059cbb, to, uint256(2e6));
+        uint256 nonce = a.d.getNonce(0);
+        bytes memory sig = _sig(admin, a.d.computeDigest(c, nonce));
+        bytes memory data = abi.encode(c, abi.encodePacked(nonce, sig));
+        a.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        used = vm.lastCallGas().gasTotalUsed;
+    }
+
+    function testGasPlainKeyOnUpstreamAgainstChanged() public {
+        // The same plain-key batch on the upstream implementation and on the changed one.
+        address oldImpl = address(new UpstreamIthacaAccount(address(oc)));
+        address oldProxy = LibEIP7702.deployProxy(oldImpl, address(this));
+        DelegatedEOA memory old;
+        (old.eoa, old.privateKey) = _randomUniqueSigner();
+        vm.etch(old.eoa, abi.encodePacked(hex"ef0100", oldProxy));
+        old.d = MockAccount(payable(old.eoa));
+
+        uint256 upstreamGas = _plainBatchGas(old);
+        uint256 changedGas = _plainBatchGas(_randomEIP7702DelegatedEOA());
+
+        console2.log("plain key batch, upstream", upstreamGas);
+        console2.log("plain key batch, changed", changedGas);
+    }
+
+    function _plainBatchGas(DelegatedEOA memory a) internal returns (uint256 used) {
+        PassKey memory plain = _randomSecp256k1PassKey();
+        usdc.mint(a.eoa, 1_000e6);
+        ERC7821.Call[] memory grant = new ERC7821.Call[](3);
+        grant[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, plain.k);
+        grant[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, plain.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        grant[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            1_000e6
+        );
+        _runRoot(a, grant);
+
+        // A fresh recipient per run, so neither run pays for the other's first balance write.
+        address to = address(uint160(uint256(keccak256(abi.encode(a.eoa)))));
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0].to = address(usdc);
+        c[0].data = abi.encodeWithSelector(0xa9059cbb, to, uint256(1e6));
+        c[1].to = address(usdc);
+        c[1].data = abi.encodeWithSelector(0xa9059cbb, to, uint256(2e6));
+        uint256 nonce = a.d.getNonce(0);
+        bytes memory sig = _sig(plain, a.d.computeDigest(c, nonce));
+        bytes memory data = abi.encode(c, abi.encodePacked(nonce, sig));
+        a.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        used = vm.lastCallGas().gasTotalUsed;
     }
 }
