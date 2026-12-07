@@ -2,6 +2,7 @@
 pragma solidity ^0.8.4;
 
 import "./Base.t.sol";
+import {console2} from "forge-std/console2.sol";
 import {TransferPolicy} from "../src/TransferPolicy.sol";
 import {RouteTarget} from "./utils/mocks/MockPolicyHooks.sol";
 import {
@@ -1270,5 +1271,307 @@ contract TransferPolicyTest is BaseTest {
         b[0].to = address(usdc);
         b[0].data = abi.encodeWithSelector(0x23b872dd, d.eoa, ATTACKER, 1);
         _agentReverts(_batch(new S[](0), b), _sel(TransferPolicy.BadShape.selector));
+    }
+
+    // ─── Gas (run with --isolate: each top-level call is its own transaction) ──
+
+    PassKey plain;
+
+    function _who(uint256 base, uint256 i) internal pure returns (address) {
+        return address(uint160(base + i));
+    }
+
+    /// @dev 400 contacts, USDC and ETH rated, no cap in the way; and a plain session key with
+    /// the same scopes and an account spend entry, the way a key without a policy is limited.
+    function _gasSetUp() internal {
+        delete tree;
+        for (uint256 i; i < 400; ++i) {
+            tree.push(L(_who(0x200000, i), 0));
+        }
+        tree.push(L(address(usdc), 1e18));
+        tree.push(L(NATIVE, ETH_RATE));
+        _regrant(_tree(), type(uint64).max, 0, address(0), new bytes32[](0));
+        usdc.mint(d.eoa, 1e15);
+        vm.deal(d.eoa, 1_000 ether);
+
+        plain = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory c = new ERC7821.Call[](6);
+        c[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, plain.k);
+        c[1].data = _scope(plain, address(usdc), bytes4(0xa9059cbb));
+        c[2].data = _scope(plain, address(usdc), bytes4(0x095ea7b3));
+        c[3].data = _scope(plain, address(drop), GasliteDrop.airdropERC20.selector);
+        c[4].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            plain.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            type(uint192).max
+        );
+        c[5].data = _scope(plain, _ANY_TARGET, _EMPTY_CALLDATA_FN_SEL);
+        _runRoot(d, c);
+    }
+
+    function _usdcTo(uint256 base, uint256 from, uint256 n, uint256 amt)
+        internal
+        pure
+        returns (S[] memory s)
+    {
+        s = new S[](n);
+        for (uint256 i; i < n; ++i) {
+            s[i] = S(address(0), _who(base, from + i), amt);
+        }
+    }
+
+    function _withToken(S[] memory s, address token) internal pure returns (S[] memory) {
+        for (uint256 i; i < s.length; ++i) {
+            s[i].token = token;
+        }
+        return s;
+    }
+
+    function _plainCalls(S[] memory s) internal pure returns (ERC7821.Call[] memory c) {
+        c = new ERC7821.Call[](s.length);
+        for (uint256 i; i < s.length; ++i) {
+            c[i] = _sendCall(s[i]);
+        }
+    }
+
+    function _gas(PassKey memory key, ERC7821.Call[] memory c) internal returns (uint256) {
+        bytes memory data = _signed(key, c, d.d.getNonce(0));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, data);
+        return vm.lastCallGas().gasTotalUsed;
+    }
+
+    function _bytes(PassKey memory key, ERC7821.Call[] memory c)
+        internal
+        view
+        returns (uint256 len, uint256 nz)
+    {
+        bytes memory data = _signed(key, c, d.d.getNonce(0));
+        len = data.length;
+        for (uint256 i; i < len; ++i) {
+            if (data[i] != 0) ++nz;
+        }
+    }
+
+    function _log(string memory label, PassKey memory key, ERC7821.Call[] memory c) internal {
+        (uint256 len, uint256 nz) = _bytes(key, c);
+        console2.log(label, _gas(key, c), len, nz);
+    }
+
+    /// @dev Plain key against hooked key, USDC to N recipients, first (fresh recipients, for
+    /// the hook unproved ones) and later (same recipients again). Columns: gas, calldata bytes,
+    /// nonzero calldata bytes.
+    function testGasNativeBatches() public {
+        _gasSetUp();
+        // Warm-up: the USDC rate claim, once per grant, kept out of the rows below.
+        _log(
+            "hooked, first send ever (rate claim + 1 contact)",
+            k,
+            _batch(_withToken(_usdcTo(0x200000, 0, 1, 1e6), address(usdc)))
+        );
+        uint256[4] memory ns = [uint256(1), 10, 50, 200];
+        uint256[4] memory from = [uint256(1), 2, 12, 200];
+        for (uint256 j; j < 4; ++j) {
+            // Its own test: the 200-recipient rows run the test itself out of gas here.
+            if (ns[j] == 200) continue;
+            uint256 n = ns[j];
+            S[] memory s = _withToken(_usdcTo(0x200000, from[j], n, 1e6), address(usdc));
+            console2.log("N", n);
+            _log("  hooked first", k, _batch(s));
+            _log("  hooked later", k, _batch(s));
+            S[] memory p = _withToken(_usdcTo(0x300000, from[j], n, 1e6), address(usdc));
+            _log("  plain first", plain, _plainCalls(p));
+            _log("  plain later", plain, _plainCalls(p));
+        }
+    }
+
+    /// @dev 200 do not fit one hooked batch (52 at most), so four batches of 50.
+    function testGasNative200() public {
+        _gasSetUp();
+        _runAgent(_batch(_withToken(_usdcTo(0x200000, 0, 1, 1e6), address(usdc))));
+        console2.log("N", uint256(200));
+        // Plain first: test memory only grows, and the hooked rows build 400-leaf proofs.
+        // A plain key's batch of 200 same-token transfers fails in the account's own spend
+        // tracking, so the plain rows are the sizes that pass, with a capped gas budget.
+        uint256[4] memory sizes = [uint256(100), 150, 175, 200];
+        for (uint256 i; i < 4; ++i) {
+            ERC7821.Call[] memory c =
+                _plainCalls(_withToken(_usdcTo(0x300000, 200, sizes[i], 1e6), address(usdc)));
+            bytes memory data = _signed(plain, c, d.d.getNonce(0));
+            uint256 snap = vm.snapshotState();
+            uint256 before = gasleft();
+            (bool ok,) = d.eoa.call{gas: 30_000_000}(
+                abi.encodeWithSelector(
+                    ERC7821.execute.selector, _ERC7821_BATCH_EXECUTION_MODE, data
+                )
+            );
+            console2.log("  plain first, N / ok / gas", sizes[i], ok, before - gasleft());
+            vm.revertToState(snap);
+        }
+        uint256[2] memory g;
+        for (uint256 round; round < 2; ++round) {
+            for (uint256 q; q < 4; ++q) {
+                g[
+                    round
+                ] += _gas(
+                    k, _batch(_withToken(_usdcTo(0x200000, 200 + 50 * q, 50, 1e6), address(usdc)))
+                );
+            }
+        }
+        console2.log("  hooked first, 4 batches of 50, summed", g[0]);
+        console2.log("  hooked later, 4 batches of 50, summed", g[1]);
+    }
+
+    function _tries(ERC7821.Call[] memory c) internal returns (bool ok, bytes memory ret) {
+        bytes memory data = _signed(k, c, d.d.getNonce(0));
+        uint256 snap = vm.snapshotState();
+        (ok, ret) = d.eoa
+            .call(
+                abi.encodeWithSelector(
+                    ERC7821.execute.selector, _ERC7821_BATCH_EXECUTION_MODE, data
+                )
+            );
+        vm.revertToState(snap);
+    }
+
+    /// @dev The largest hooked batch under the hook's 150,000 gas ceiling, first and later.
+    function testGasNativeMaxN() public {
+        _gasSetUp();
+        _runAgent(_batch(_withToken(_usdcTo(0x200000, 399, 1, 1e6), address(usdc))));
+        uint256 lo = _maxN(1, 399);
+        console2.log("max N, first (all unproved)", lo);
+        (, bytes memory why) =
+            _tries(_batch(_withToken(_usdcTo(0x200000, 0, lo + 1, 1e6), address(usdc))));
+        console2.log("  one more reverts with bytes", why.length);
+
+        for (uint256 i; i < 390; i += 10) {
+            _runAgent(_batch(_withToken(_usdcTo(0x200000, i, 10, 1e6), address(usdc))));
+        }
+        lo = _maxN(1, 390);
+        console2.log("max N, later (all remembered)", lo);
+        if (lo < 390) {
+            (, why) = _tries(_batch(_withToken(_usdcTo(0x200000, 0, lo + 1, 1e6), address(usdc))));
+            console2.log("  one more reverts with bytes", why.length);
+        }
+    }
+
+    function _maxN(uint256 lo, uint256 hi) internal returns (uint256) {
+        while (lo < hi) {
+            uint256 mid = (lo + hi + 1) / 2;
+            (bool ok,) = _tries(_batch(_withToken(_usdcTo(0x200000, 0, mid, 1e6), address(usdc))));
+            if (ok) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    }
+
+    function _approveList(address[] memory to, uint256[] memory amounts, address token) internal {
+        bytes32[] memory h = new bytes32[](1);
+        h[0] = policy.dropHash(token, to, amounts);
+        _approveDrops(h);
+    }
+
+    /// @dev Approved list hashes through GasliteDrop, hooked; a plain key doing the same drop.
+    function testGasDrops() public {
+        _gasSetUp();
+        (address[] memory w, uint256[] memory wa) = _list(1, 1e6);
+        _approveList(w, wa, address(usdc));
+        _log("hooked drop, first ever (rate claim + 1)", k, _dropCalls(address(usdc), w, wa));
+
+        uint256[3] memory ns = [uint256(10), 50, 200];
+        for (uint256 j; j < 3; ++j) {
+            uint256 n = ns[j];
+            address[] memory to = new address[](n);
+            uint256[] memory a1 = new uint256[](n);
+            uint256[] memory a2 = new uint256[](n);
+            for (uint256 i; i < n; ++i) {
+                to[i] = _who(0x400000 + j * 0x1000, i);
+                a1[i] = 5e6;
+                a2[i] = 6e6;
+            }
+            _approveList(to, a1, address(usdc));
+            _approveList(to, a2, address(usdc));
+            console2.log("N", n);
+            _log("  hooked drop first", k, _dropCalls(address(usdc), to, a1));
+            _log("  hooked drop later", k, _dropCalls(address(usdc), to, a2));
+            for (uint256 i; i < n; ++i) {
+                to[i] = _who(0x500000 + j * 0x1000, i);
+            }
+            _log("  plain drop first", plain, _plainDrop(to, a1));
+            _log("  plain drop later", plain, _plainDrop(to, a2));
+            for (uint256 i; i < n; ++i) {
+                to[i] = _who(0x600000 + j * 0x1000, i);
+                a1[i] = 0.0001 ether;
+            }
+            _approveList(to, a1, NATIVE);
+            _log(
+                "  hooked ETH drop first (incl. rate claim at N=10)", k, _dropCalls(NATIVE, to, a1)
+            );
+        }
+    }
+
+    function _plainDrop(address[] memory to, uint256[] memory amounts)
+        internal
+        view
+        returns (ERC7821.Call[] memory c)
+    {
+        uint256 total;
+        for (uint256 i; i < amounts.length; ++i) {
+            total += amounts[i];
+        }
+        c = new ERC7821.Call[](2);
+        c[0].to = address(usdc);
+        c[0].data = abi.encodeWithSelector(0x095ea7b3, address(drop), total);
+        c[1].to = address(drop);
+        c[1].data = abi.encodeCall(GasliteDrop.airdropERC20, (address(usdc), to, amounts, total));
+    }
+
+    function _rootGas(ERC7821.Call[] memory c) internal returns (uint256) {
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory sig = _sig(d, d.d.computeDigest(c, nonce));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(c, abi.encodePacked(nonce, sig)));
+        return vm.lastCallGas().gasTotalUsed;
+    }
+
+    /// @dev The passkey's side: the phone grant, a plain grant, and later drop approvals.
+    function testGasGrant() public {
+        PassKey memory k4 = _agentKey();
+        console2.log(
+            "phone grant (8 calls, no drops)",
+            _rootGas(_phoneGrant(k4, _init(_tree(), CAP, 0, address(0), new bytes32[](0))))
+        );
+        PassKey memory k5 = _agentKey();
+        bytes32[] memory h10 = new bytes32[](10);
+        for (uint256 i; i < 10; ++i) {
+            h10[i] = keccak256(abi.encode(i));
+        }
+        console2.log(
+            "phone grant with 10 drop hashes",
+            _rootGas(_phoneGrant(k5, _init(_tree(), CAP, 0, address(0), h10)))
+        );
+        PassKey memory k6 = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory c = new ERC7821.Call[](3);
+        c[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, k6.k);
+        c[1].data = _scope(k6, address(usdc), bytes4(0xa9059cbb));
+        c[2].data = abi.encodeWithSelector(
+            GuardedExecutor.setSpendLimit.selector,
+            k6.keyHash,
+            address(usdc),
+            GuardedExecutor.SpendPeriod.Day,
+            CAP
+        );
+        console2.log("plain grant (USDC transfer scope + spend entry)", _rootGas(c));
+        ERC7821.Call memory a;
+        a.to = address(policy);
+        bytes32[] memory h1 = new bytes32[](1);
+        h1[0] = keccak256("one");
+        a.data = abi.encodeCall(TransferPolicy.approveDrops, (k.keyHash, h1));
+        console2.log("approveDrops, 1 hash", _rootGas(_one(a)));
+        for (uint256 i; i < 10; ++i) {
+            h10[i] = keccak256(abi.encode(i, "later"));
+        }
+        a.data = abi.encodeCall(TransferPolicy.approveDrops, (k.keyHash, h10));
+        console2.log("approveDrops, 10 hashes", _rootGas(_one(a)));
     }
 }
