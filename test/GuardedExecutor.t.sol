@@ -5,6 +5,7 @@ import "./utils/SoladyTest.sol";
 import "./Base.t.sol";
 import "./utils/mocks/MockCallChecker.sol";
 import "./utils/mocks/MockCounter.sol";
+import {AllowAllPolicy} from "./utils/mocks/MockPolicyHooks.sol";
 
 contract GuardedExecutorTest is BaseTest {
     mapping(uint256 => mapping(address => uint256)) expectedSpents;
@@ -946,6 +947,58 @@ contract GuardedExecutorTest is BaseTest {
         if (token != address(0) && _randomChance(2)) {
             c.data = abi.encodeWithSignature("anotherTransfer(address,uint256)", to, amount);
         }
+    }
+
+    /// @dev A hooked key's batch skips its spend entries, but its non-zero ERC20 and Permit2
+    /// approvals are still revoked after the batch.
+    function testHookedKeyApprovalsRevoked() public {
+        _deployPermit2();
+        DelegatedEOA memory d = _randomEIP7702DelegatedEOA();
+        PassKey memory k = _randomSecp256k1PassKey();
+        address token = address(paymentToken);
+        vm.startPrank(d.eoa);
+        d.d.authorize(k.k);
+        d.d.setCanExecute(k.keyHash, _ANY_TARGET, _ANY_FN_SEL, true);
+        d.d.setPolicy(k.keyHash, address(new AllowAllPolicy()), "");
+        vm.stopPrank();
+
+        ERC7821.Call[] memory calls = new ERC7821.Call[](5);
+        calls[0].to = token;
+        calls[0].data = abi.encodeWithSignature("approve(address,uint256)", address(0xb0b), 1 ether);
+        calls[1].to = _PERMIT2;
+        calls[1].data = abi.encodeWithSignature(
+            "approve(address,address,uint160,uint48)",
+            token,
+            address(0xb0b),
+            uint160(1 ether),
+            uint48(block.timestamp + 1 days)
+        );
+        // Zero approvals and a call without a selector are left alone.
+        calls[2].to = token;
+        calls[2].data = abi.encodeWithSignature("approve(address,uint256)", address(0xc0c), 0);
+        calls[3].to = _PERMIT2;
+        calls[3].data = abi.encodeWithSignature(
+            "approve(address,address,uint160,uint48)",
+            token,
+            address(0xc0c),
+            uint160(0),
+            uint48(block.timestamp + 1 days)
+        );
+        calls[4].to = address(0xd0d);
+
+        uint256 nonce = d.d.getNonce(0);
+        bytes memory sig = _sig(k, d.d.computeDigest(calls, nonce));
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, abi.encode(calls, abi.encodePacked(nonce, sig)));
+
+        assertEq(MockPaymentToken(token).allowance(d.eoa, address(0xb0b)), 0);
+        (bool ok, bytes memory result) = _PERMIT2.staticcall(
+            abi.encodeWithSignature(
+                "allowance(address,address,address)", d.eoa, token, address(0xb0b)
+            )
+        );
+        assertTrue(ok);
+        (uint160 amount,,) = abi.decode(result, (uint160, uint48, uint48));
+        assertEq(amount, 0);
     }
 
     function _deployPermit2() internal {

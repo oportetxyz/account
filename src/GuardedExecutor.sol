@@ -238,30 +238,18 @@ abstract contract GuardedExecutor is ERC7821 {
         if (keyHash == bytes32(0) || _isSuperAdmin(keyHash)) {
             return ERC7821._execute(calls, keyHash);
         }
+        // A hooked key's batch is bounded by its policy; its spend entries count `pay` only.
+        address policy = _getGuardedExecutorKeyStorage(keyHash).policy;
+        if (policy != address(0)) return _executeHooked(calls, keyHash, policy);
 
         SpendStorage storage spends = _getGuardedExecutorKeyStorage(keyHash).spends;
-        address policy = _getGuardedExecutorKeyStorage(keyHash).policy;
-        bytes memory context;
-        if (policy != address(0)) {
-            // Held until after `postCheck`, so no batch and no `pay` runs inside this one.
-            _setPolicyLock(true);
-            context = abi.decode(
-                _callHook(
-                    policy,
-                    _POLICY_PRECHECK_GAS,
-                    abi.encodeCall(IPolicyHook.preCheck, (keyHash, msg.sender, msg.value, calls))
-                ),
-                (bytes)
-            );
-        }
         _ExecuteTemps memory t;
 
         // Collect all ERC20 tokens that need to be guarded,
         // and initialize their transfer amounts as zero.
         // Used for the check on their before and after balances, in case the batch calls
         // some contract that is authorized to transfer out tokens on behalf of the eoa.
-        // A hooked key's spend entries count `pay` only, so its batch reads none of them.
-        uint256 n = policy == address(0) ? spends.tokens.length() : 0;
+        uint256 n = spends.tokens.length();
         for (uint256 i; i < n; ++i) {
             address token = spends.tokens.at(i);
             if (token != address(0)) {
@@ -324,7 +312,6 @@ abstract contract GuardedExecutor is ERC7821 {
         // Collect the ERC20 balances before the batch execution.
         uint256[] memory balancesBefore = DynamicArrayLib.malloc(t.erc20s.length());
         for (uint256 i; i < t.erc20s.length(); ++i) {
-            if (policy != address(0)) break;
             address token = t.erc20s.getAddress(i);
             balancesBefore.set(i, SafeTransferLib.balanceOf(token, address(this)));
         }
@@ -334,10 +321,7 @@ abstract contract GuardedExecutor is ERC7821 {
 
         // Perform after the `_execute`, so that in the case where `calls`
         // contain a `setSpendLimit`, it will affect the `_incrementSpent`.
-        // A hooked key's batch is bounded by its policy; its spend entries count `pay` only.
-        if (policy == address(0)) {
-            _incrementSpent(spends.spends[address(0)], address(0), totalNativeSpend);
-        }
+        _incrementSpent(spends.spends[address(0)], address(0), totalNativeSpend);
 
         // Revoke all non-zero approvals that have been made.
         // As spend permissions are whitelist style, we need to make sure that
@@ -357,7 +341,6 @@ abstract contract GuardedExecutor is ERC7821 {
         for (uint256 i; i < t.erc20s.length(); ++i) {
             address token = t.erc20s.getAddress(i);
             TokenSpendStorage storage tokenSpends = spends.spends[token];
-            if (policy != address(0)) break; // Counted by the policy, see above.
             _incrementSpent(
                 tokenSpends,
                 token,
@@ -375,15 +358,58 @@ abstract contract GuardedExecutor is ERC7821 {
                 )
             );
         }
+    }
 
-        if (policy != address(0)) {
+    /// @dev Runs a hooked key's batch between its policy's `preCheck` and `postCheck`.
+    /// Non-zero ERC20 and Permit2 approvals made in the batch are revoked after it, as for
+    /// any other key; the spend entries are not read.
+    function _executeHooked(Call[] calldata calls, bytes32 keyHash, address policy) internal {
+        // Held until after `postCheck`, so no batch and no `pay` runs inside this one.
+        _setPolicyLock(true);
+        bytes memory context = abi.decode(
             _callHook(
                 policy,
-                _POLICY_POSTCHECK_GAS,
-                abi.encodeCall(IPolicyHook.postCheck, (keyHash, context))
-            );
-            _setPolicyLock(false);
+                _POLICY_PRECHECK_GAS,
+                abi.encodeCall(IPolicyHook.preCheck, (keyHash, msg.sender, msg.value, calls))
+            ),
+            (bytes)
+        );
+
+        _ExecuteTemps memory t;
+        for (uint256 i; i < calls.length; ++i) {
+            (address target,, bytes calldata data) = _get(calls, i);
+            if (data.length < 4) continue;
+            uint32 fnSel = uint32(bytes4(LibBytes.loadCalldata(data, 0x00)));
+            // `approve(address,uint256)`.
+            if (fnSel == 0x095ea7b3) {
+                if (LibBytes.loadCalldata(data, 0x24) == 0) continue; // `amount == 0`.
+                t.approvedERC20s.p(target);
+                t.approvalSpenders.p(LibBytes.loadCalldata(data, 0x04).lsbToAddress()); // `spender`.
+            }
+            // Permit2 `approve(address,address,uint160,uint48)`.
+            if (fnSel == 0x87517c45) {
+                if (target != _PERMIT2) continue;
+                if (LibBytes.loadCalldata(data, 0x44) == 0) continue; // `amount == 0`.
+                t.permit2ERC20s.p(LibBytes.loadCalldata(data, 0x04).lsbToAddress()); // `token`.
+                t.permit2Spenders.p(LibBytes.loadCalldata(data, 0x24).lsbToAddress()); // `spender`.
+            }
         }
+
+        ERC7821._execute(calls, keyHash);
+
+        for (uint256 i; i < t.approvedERC20s.length(); ++i) {
+            address token = t.approvedERC20s.getAddress(i);
+            SafeTransferLib.safeApprove(token, t.approvalSpenders.getAddress(i), 0);
+        }
+        for (uint256 i; i < t.permit2ERC20s.length(); ++i) {
+            address token = t.permit2ERC20s.getAddress(i);
+            SafeTransferLib.permit2Lockdown(token, t.permit2Spenders.getAddress(i));
+        }
+
+        _callHook(
+            policy, _POLICY_POSTCHECK_GAS, abi.encodeCall(IPolicyHook.postCheck, (keyHash, context))
+        );
+        _setPolicyLock(false);
     }
 
     /// @dev Override to add a check on `keyHash`.
