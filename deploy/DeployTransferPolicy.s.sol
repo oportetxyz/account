@@ -18,8 +18,8 @@ import {TransferPolicy} from "../src/TransferPolicy.sol";
  *        transfer_drop_codehash  its runtime code hash, checked on every drop
  *
  *      The address follows from those args and `salt`, so it is printed before anything is
- *      sent. The code hash is checked against the forked chain before deploying, so a wrong
- *      address or chain fails in the dry run. Without --broadcast every call runs against a
+ *      sent. `checkArgs` refuses an airdropper with no code or another code hash on the forked
+ *      chain before deploying, so a wrong address or chain fails in the dry run. Without --broadcast every call runs against a
  *      fork of the chain: the dry run.
  *
  * Environment:
@@ -45,7 +45,7 @@ contract DeployTransferPolicy is Script, Config, SafeSingletonDeployer {
 
         vm.createSelectFork(vm.envString(string.concat("RPC_", vm.toString(chainId))));
         require(block.chainid == chainId, "chain id mismatch");
-        require(drop.codehash == codehash, "transfer_drop code hash mismatch");
+        checkArgs(drop, codehash);
         if (policy.code.length > 0) {
             console.log("TransferPolicy already deployed");
             return policy;
@@ -55,6 +55,13 @@ contract DeployTransferPolicy is Script, Config, SafeSingletonDeployer {
             "TransferPolicy deployed at an unexpected address"
         );
         console.log("TransferPolicy deployed");
+    }
+
+    /// @dev The airdropper must be a contract with the configured code: an ETH drop to an
+    ///      address with no code would leave the ETH there.
+    function checkArgs(address drop, bytes32 codehash) public view {
+        require(drop.code.length != 0, "transfer_drop has no code");
+        require(drop.codehash == codehash, "transfer_drop code hash mismatch");
     }
 
     /// @dev The config loader resolves every chain's ${RPC_<id>}, but only the target chain is

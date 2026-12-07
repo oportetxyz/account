@@ -143,7 +143,9 @@ contract TransferPolicy is IPolicyHook {
     ) public drops;
     mapping(address account => mapping(bytes32 keyHash => Grant)) public grants;
 
+    /// @dev An airdropper with no code would keep an ETH drop's value, so none is accepted.
     constructor(address drop, bytes32 dropCodehash) {
+        if (drop.code.length == 0) revert AirdropNotPinned();
         DROP = drop;
         DROP_CODEHASH = dropCodehash;
     }
