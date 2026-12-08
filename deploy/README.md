@@ -143,6 +143,24 @@ IthacaAccount requires Orchestrator;
 AccountProxy requires IthacaAccount;
 SimpleFunder requires Orchestrator.
 
+## Deployed (2026-12-08, from commit 9e2bdb6)
+
+Account 0.5.11 and its proxy sit at the same addresses on all seven configured chains
+(1, 137, 4153, 4663, 8453, 84532, 11155931), recorded in `config.toml`:
+
+- `IthacaAccount` `0xB33dE7E47D898A8460c2D62fe4E1869aF650F0e5`
+- `AccountProxy` `0xd3F2f81a5694541E84C7462cA0CAF6856d221D3A`
+- `PolicyHooks`, deployed by the account's constructor, `0xf8818637418422eaf2A2C7F3784Ffd31a24F42Ca`
+
+The two policies are on Base (8453) only:
+
+- `SpotPolicy` `0xb931f3Eb494CBA3fd3350760792b6C77D3512E00`
+- `TransferPolicy` `0x1505e3C5063Ca1104BC24019c8916acBd9324Ce7`
+
+The 0.5.10 account `0xa172f2a1d80859aB66c67289b82C7b084dd4fFC8` and its proxy
+`0x9cEC2E86E7Cb43cB56350d8f928DFC194727E096` stay in place: accounts made before the relay
+switch keep that proxy and move to the new account through `upgradeProxyAccount`.
+
 ## Size Check (must pass before any deploy)
 
 `IthacaAccount` must stay under the EIP-170 runtime limit of 24,576 bytes, which every chain we
