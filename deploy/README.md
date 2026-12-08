@@ -159,6 +159,22 @@ the default build crosses the limit. The account's calls to key policies live in
 `PolicyHooks`, which the account deploys in its constructor and reaches only by delegatecall,
 only for a key that has a policy.
 
+## SpotPolicy Limits
+
+What a SpotPolicy grant does not bound, so it is a listing and grant matter:
+
+- The period limit counts the USDC a buy pays and the loss a sell makes against the book cost.
+  It measures the token sold and USDC only. Any other token is outside it: the route's calldata
+  is not decoded, so what protects other tokens is the attester plus the account holding no
+  standing allowance that the router, or a contract a route can make pull for the account, can
+  spend.
+- The loss is measured at book cost. With the attester and the agent key both hostile, a holding
+  worth more than its book cost sells at cost and counts nothing, so the worst case is the limit
+  per period plus the gain above book cost across the book.
+- A token that refuses a non-zero approve over a non-zero allowance (USDT's rule) cannot be sold
+  while the user holds a standing allowance to the router; the user clears it with a root call.
+- A token that refuses `approve(spender, 0)` buys but never sells.
+
 ## Quick Start - Complete Workflow
 
 Standard deployment process in order:

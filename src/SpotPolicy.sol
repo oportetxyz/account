@@ -15,6 +15,7 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// @title SpotPolicy
 /// @notice A session key's swaps: one token in, one out, USDC on exactly one side, through one
 /// pinned router, at no worse than an attested minimum out, inside a USDC limit per day or month.
+/// A buy counts the USDC it pays; a sell counts only its loss against the book cost.
 /// USDC, the router and the attester are fixed per deployment. Each (account, key) has one packed
 /// slot; list rows are keyed by the install epoch, so a re-grant starts from empty rows. Rows are
 /// written only by `onInstall`, which needs an admin key in the account's context.
@@ -25,6 +26,13 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// while the user holds a standing allowance to the router from outside the grant: the batch has
 /// one approve and a hooked key's zero approve is refused. The user clears it with a root call.
 /// A token that refuses `approve(spender, 0)` buys but never sells: the account's reset reverts.
+/// The period limit measures the token sold and USDC only; any other token is outside it. The
+/// route's calldata is not decoded, so what protects other tokens is the attester plus the
+/// account holding no standing allowance the router, or a contract a route can make pull for
+/// the account, can spend.
+/// A sell's loss is measured at book cost: with the attester and the agent key both hostile, a
+/// holding worth more than its book cost sells at cost and counts nothing, so the worst case is
+/// the limit per period plus the gain above book cost across the book.
 contract SpotPolicy is IPolicyHook {
     enum Period {
         Day,
@@ -351,8 +359,11 @@ contract SpotPolicy is IPolicyHook {
     }
 
     /// @dev Moves the token's row by measured amounts and returns what the limit counts: the
-    /// USDC paid on a buy; on a sell the larger of the USDC received and the book cost of the
-    /// units sold, so a dumped price still counts what the units cost.
+    /// USDC paid on a buy; on a sell only its loss, the book cost of the units sold less the
+    /// USDC received, floored at zero. So a dumped price counts what the units cost, while a
+    /// flat or profitable sell counts nothing and a key that bought to its limit can still exit.
+    /// Value an agent can destroy per period is bounded by the limit at book cost. A sell that
+    /// measures zero units moved nothing out of the account's token in, so it counts nothing.
     function _moveBook(
         mapping(address => Row) storage book,
         address token,
@@ -372,7 +383,7 @@ contract SpotPolicy is IPolicyHook {
             return usdc;
         }
         if (units > r.units) revert NotInBook(token);
-        if (units == 0) return usdc;
+        if (units == 0) return 0;
         // Rounded up, so dust sells never count less than one sell of their sum.
         uint256 share = FixedPointMathLib.fullMulDivUp(r.cost, units, r.units);
         book[token] = Row(
@@ -382,7 +393,7 @@ contract SpotPolicy is IPolicyHook {
             SafeCastLib.toUint128(r.units - units),
             SafeCastLib.toUint64(r.cost - share)
         );
-        return usdc > share ? usdc : share;
+        return share > usdc ? share - usdc : 0;
     }
 
     /// @dev Returns the start of the day (UTC) or calendar month holding `timestamp`.

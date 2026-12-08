@@ -458,7 +458,8 @@ contract SpotPolicyTest is BaseTest {
 
         assertEq(usdc.balanceOf(d.eoa) - usdcBefore, 100e6);
         assertEq(weth.allowance(d.eoa, address(router)), 0);
-        assertEq(_spent(), 100e6);
+        // 100 received for units that cost 99.999 in the book: no loss, nothing counted.
+        assertEq(_spent(), 0);
     }
 
     // ─── Destination lock and price floor ───────────────────────────────
@@ -532,8 +533,8 @@ contract SpotPolicyTest is BaseTest {
 
         _swap(_fair(address(fresh), 500e18, address(usdc), 99e6));
         assertEq(fresh.balanceOf(d.eoa), 0);
-        // The sell returned 99 but the units cost 100: the book cost counts.
-        assertEq(_spent(), 200e6);
+        // The sell returned 99 for units that cost 100: the buy and the loss of 1 count.
+        assertEq(_spent(), 101e6);
     }
 
     function testRouterPullingMoreThanDeclaredReverts() public {
@@ -623,12 +624,21 @@ contract SpotPolicyTest is BaseTest {
 
     // ─── Limit per period ───────────────────────────────────────────────
 
+    /// @dev Buys count what they paid; a fair sell between them gives no room back. The day
+    /// (UTC) ends the count.
     function testDailyLimitHoldsAndResets() public {
         _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
         _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        assertEq(_spent(), 200e6);
 
         SwapArgs memory third = _fair(address(usdc), 100e6, address(weth), 0.03e18);
         _swapReverts(third, _sel(SpotPolicy.OverLimit.selector));
+        // A loss past the room left is refused the same way: 0.03 WETH cost about 100.
+        _swapReverts(
+            _fair(address(weth), 0.03e18, address(usdc), 40e6), _sel(SpotPolicy.OverLimit.selector)
+        );
+        assertEq(_spent(), 200e6);
 
         vm.warp(T0 + 1 days);
         _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
@@ -646,6 +656,145 @@ contract SpotPolicyTest is BaseTest {
         vm.warp(T0 + 31 days); // 2026-02-01
         _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
         assertEq(_spent(), 100e6);
+    }
+
+    // ─── A sell counts only its loss ────────────────────────────────────
+
+    /// @dev A key that bought to its whole limit can still sell flat or at a profit.
+    function testSellAfterFullLimitCountsNothing() public {
+        MockPaymentToken link = new MockPaymentToken();
+        _swap(_fair(address(usdc), 250e6, address(link), 25e18));
+        assertEq(_spent(), 250e6);
+        _swapReverts(
+            _fair(address(usdc), 1e6, address(link), 0.1e18), _sel(SpotPolicy.OverLimit.selector)
+        );
+
+        _swap(_fair(address(link), 10e18, address(usdc), 100e6));
+        assertEq(_spent(), 250e6);
+        _swap(_fair(address(link), 15e18, address(usdc), 200e6));
+        assertEq(_spent(), 250e6);
+        (, uint128 units, uint64 cost) = _row(address(link));
+        assertEq(units, 0);
+        assertEq(cost, 0);
+    }
+
+    /// @dev 5 of 10 units that cost 100 sold for 30: the loss of 20 is what counts.
+    function testLosingSellWithRoomCountsTheLoss() public {
+        MockPaymentToken link = new MockPaymentToken();
+        _swap(_fair(address(usdc), 100e6, address(link), 10e18));
+        _swap(_fair(address(link), 5e18, address(usdc), 30e6));
+        assertEq(_spent(), 120e6);
+        (, uint128 units, uint64 cost) = _row(address(link));
+        assertEq(units, 5e18);
+        assertEq(cost, 50e6);
+    }
+
+    /// @dev With the limit used up, a sell that loses even 1 is refused and moves nothing.
+    function testLosingSellWithoutRoomReverts() public {
+        MockPaymentToken link = new MockPaymentToken();
+        _swap(_fair(address(usdc), 250e6, address(link), 25e18));
+        _swapReverts(
+            _fair(address(link), 1e18, address(usdc), 9_999_999),
+            _sel(SpotPolicy.OverLimit.selector)
+        );
+        assertEq(_spent(), 250e6);
+        assertEq(link.balanceOf(d.eoa), 25e18);
+        _swap(_fair(address(link), 1e18, address(usdc), 10e6));
+        assertEq(_spent(), 250e6);
+    }
+
+    /// @dev A sell that measures zero units counts nothing, and nothing leaves: the token in
+    /// did not fall (that is what zero units means), and the USDC out must rise by the floor.
+    function testZeroUnitSellMovesNothingOut() public {
+        router.setShort(1e18);
+        uint256 usdcBefore = usdc.balanceOf(d.eoa);
+        _swap(_fair(address(weth), 1e18, address(usdc), 5e6));
+        assertEq(_spent(), 0);
+        assertEq(weth.balanceOf(d.eoa), 10e18);
+        assertEq(usdc.balanceOf(d.eoa), usdcBefore + 5e6);
+        assertEq(weth.allowance(d.eoa, address(router)), 0);
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        assertEq(units, 10e18);
+        assertEq(cost, 33_333e6);
+    }
+
+    /// @dev A route that pulls nothing of the token in but drains USDC through a standing
+    /// allowance is refused by the floor; one that drains the token in is no longer a zero-unit
+    /// sell and counts its loss.
+    function testZeroUnitSellCannotHideADrain() public {
+        RouteTarget drain = new RouteTarget();
+        ERC7821.Call[] memory c = new ERC7821.Call[](2);
+        c[0] = ERC7821.Call(
+            address(usdc), 0, abi.encodeWithSelector(0x095ea7b3, address(drain), 1_000e6)
+        );
+        c[1] = ERC7821.Call(
+            address(weth), 0, abi.encodeWithSelector(0x095ea7b3, address(drain), 1e18)
+        );
+        _runRoot(d, c);
+        router.setShort(1e18);
+
+        drain.arm(
+            address(usdc), abi.encodeWithSelector(0x23b872dd, d.eoa, ATTACKER, uint256(1_000e6))
+        );
+        SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 5e6);
+        a.target = address(drain);
+        _swapReverts(a, _sel(SpotPolicy.BelowMinOut.selector));
+
+        drain.arm(address(weth), abi.encodeWithSelector(0x23b872dd, d.eoa, ATTACKER, uint256(1e18)));
+        a = _fair(address(weth), 1e18, address(usdc), 5e6);
+        a.target = address(drain);
+        _swapReverts(a, _sel(SpotPolicy.OverLimit.selector));
+
+        assertEq(usdc.balanceOf(ATTACKER), 0);
+        assertEq(weth.balanceOf(ATTACKER), 0);
+        assertEq(_spent(), 0);
+    }
+
+    /// @dev Random buys and sells at any price inside one day: what is counted is always the
+    /// USDC paid on buys plus the losses sells realised, and never past the limit.
+    function testFuzzSpentIsBuysPlusLosses(uint256 seed) public {
+        uint256 limit = 1_000e6;
+        _regrant(limit, address(0), 0, 0);
+        MockPaymentToken link = new MockPaymentToken();
+        uint256 u;
+        uint256 c;
+        uint256 model;
+        for (uint256 i; i < 10; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(seed, i)));
+            uint256 r1 = uint128(r >> 8);
+            uint256 r2 = r >> 136;
+            SwapArgs memory a;
+            uint256 counted;
+            if (u == 0 || r & 1 == 0) {
+                uint256 pay = bound(r1, 1, 600e6);
+                usdc.mint(d.eoa, pay);
+                a = _fair(address(usdc), pay, address(link), 0);
+                a.payOut = bound(r2, 1, 1e24);
+                counted = pay;
+            } else {
+                uint256 x = bound(r1, 1, u);
+                uint256 share = (c * x + u - 1) / u;
+                uint256 got = bound(r2, 0, 2 * share + 1);
+                a = _fair(address(link), x, address(usdc), 0);
+                a.payOut = got;
+                counted = share > got ? share - got : 0;
+            }
+            if (model + counted > limit) {
+                _swapReverts(a, _sel(SpotPolicy.OverLimit.selector));
+            } else {
+                _swap(a);
+                model += counted;
+                if (a.tokenIn == address(usdc)) {
+                    u += a.payOut;
+                    c += a.amountIn;
+                } else {
+                    c -= (c * a.amountIn + u - 1) / u;
+                    u -= a.amountIn;
+                }
+            }
+            assertEq(_spent(), model);
+            assertLe(_spent(), limit);
+        }
     }
 
     function _reconfigure(SpotPolicy.Period period, uint256 limit)
@@ -670,38 +819,58 @@ contract SpotPolicyTest is BaseTest {
 
     // ─── Hostile agent and attester ─────────────────────────────────────
 
-    /// @dev Agent and
-    /// attester both hostile, a dust floor signed. Seeded 10 WETH at 30,000 cost, limit 500.
+    /// @dev Agent and attester both hostile, selling for nothing. Seeded 10 WETH at 30,000
+    /// cost, limit 500. A sell counts its loss at book cost, so a period loses at most 500 of
+    /// book cost: the cost leaving the row per day is the bound, not the units' market value.
     function testBothHostileSellEverything() public {
         _regrant(500e6, address(weth), 10e18, 30_000e6);
         MockPaymentToken link = new MockPaymentToken();
         link.mint(d.eoa, 1_000e18);
 
         _swapReverts(
-            _fair(address(weth), 10e18, address(usdc), 1), _sel(SpotPolicy.OverLimit.selector)
+            _fair(address(weth), 10e18, address(usdc), 0), _sel(SpotPolicy.OverLimit.selector)
         );
         // A deposit after the grant is not in the book.
         _swapReverts(
-            _fair(address(link), 1_000e18, address(usdc), 1),
+            _fair(address(link), 1_000e18, address(usdc), 0),
             abi.encodeWithSelector(SpotPolicy.NotInBook.selector, address(link))
         );
 
-        // The largest dumped sell moves at most one limit of book cost, then nothing more.
+        // The largest sell for nothing moves exactly one limit of book cost, then nothing more.
         uint256 x = uint256(10e18) * 500 / 30_000;
         _swapReverts(
-            _fair(address(weth), x + 1, address(usdc), 1), _sel(SpotPolicy.OverLimit.selector)
+            _fair(address(weth), x + 1, address(usdc), 0), _sel(SpotPolicy.OverLimit.selector)
         );
-        _swap(_fair(address(weth), x, address(usdc), 1));
+        _swap(_fair(address(weth), x, address(usdc), 0));
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        assertEq(30_000e6 - uint256(cost), 500e6);
         assertEq(_spent(), 500e6);
+        // Not even dust, and not a sell at a 1 wei loss.
         _swapReverts(
-            _fair(address(weth), 1e15, address(usdc), 1), _sel(SpotPolicy.OverLimit.selector)
+            _fair(address(weth), 1e15, address(usdc), 0), _sel(SpotPolicy.OverLimit.selector)
+        );
+        _swapReverts(
+            _fair(address(weth), 1e15, address(usdc), 2_999_999),
+            _sel(SpotPolicy.OverLimit.selector)
         );
 
         vm.warp(block.timestamp + 1 days);
-        _swap(_fair(address(weth), x, address(usdc), 1));
-        assertLe(_spent(), 500e6);
+        _swap(_fair(address(weth), x, address(usdc), 0));
+        (, uint128 units2, uint64 cost2) = _row(address(weth));
+        assertLe(uint256(cost) - cost2, 500e6);
+        assertEq(units - units2, x);
+        assertEq(_spent(), uint256(cost) - cost2);
         assertEq(weth.balanceOf(d.eoa), 10e18 - 2 * x);
         assertEq(link.balanceOf(d.eoa), 1_000e18);
+    }
+
+    /// @dev The bound is at book cost. A holding handed over at a cost below what it now
+    /// fetches sells at its book cost and counts nothing, whatever the market gives.
+    function testLossIsMeasuredAtBookCost() public {
+        _regrant(250e6, address(weth), 10e18, 1_000e6);
+        _swap(_fair(address(weth), 10e18, address(usdc), 1_000e6));
+        assertEq(_spent(), 0);
+        assertEq(weth.balanceOf(d.eoa), 0);
     }
 
     /// @dev A leaked attester key used to keep working with no stop. Now the
@@ -754,7 +923,8 @@ contract SpotPolicyTest is BaseTest {
         assertTrue(seen);
         assertEq(units, 0);
         assertEq(cost, 0);
-        assertEq(_spent(), 201e6);
+        // The sell made 1 over cost, so only the buy counts.
+        assertEq(_spent(), 100e6);
     }
 
     /// @dev A token with no row, and a sell above the row's units.
@@ -804,11 +974,11 @@ contract SpotPolicyTest is BaseTest {
         assertEq(last, 1500);
     }
 
-    /// @dev A sell above cost counts the USDC received.
-    function testSellAboveCostCountsReceived() public {
+    /// @dev A sell above cost counts nothing and still moves the row by the cost share.
+    function testSellAboveCostCountsNothing() public {
         _regrant(250e6, address(weth), 10e18, 1_000e6);
         _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
-        assertEq(_spent(), 100e6);
+        assertEq(_spent(), 0);
         (, uint128 units, uint64 cost) = _row(address(weth));
         assertEq(units, 10e18 - 0.03e18);
         assertEq(cost, 1_000e6 - 3e6);
@@ -930,7 +1100,8 @@ contract SpotPolicyTest is BaseTest {
         assertEq(units, 0);
         assertEq(cost, 0);
         assertEq(weth.balanceOf(d.eoa), 0);
-        assertEq(_spent(), 100e6 + 30_100e6);
+        // The buy, then both sells at their whole cost less the 1 each received.
+        assertEq(_spent(), 100e6 + 30_100e6 - 2);
 
         // Sold to zero, the leaf still cannot come back.
         weth.mint(d.eoa, 10e18);
@@ -1057,7 +1228,8 @@ contract SpotPolicyTest is BaseTest {
         assertEq(units, 0);
         assertEq(cost, 0);
         assertEq(rb.balanceOf(d.eoa), 100e18);
-        assertEq(_spent(), 200e6);
+        // The buy, then the sell's loss: the units' cost less the 1 received.
+        assertEq(_spent(), 200e6 - 1);
     }
 
     // ─── Revoke ─────────────────────────────────────────────────────────
