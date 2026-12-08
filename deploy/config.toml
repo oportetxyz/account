@@ -144,6 +144,11 @@ account_proxy_deployed = "0x9cEC2E86E7Cb43cB56350d8f928DFC194727E096"
 simulator_deployed = "0x3006de101E96e85272d5B5Ad07A9738fa7678008"
 simple_funder_deployed = "0x83AE602E15C01D7197810539e7E1A5E5Dd029eb1"
 escrow_deployed = "0xCd075ceb5Cd463a9233a8085fc915767139F655c"
+spot_usdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+spot_router = "0x50c4E75a512F2A14A7b304787Adf79C4531A5909"
+spot_attester = "0x0C4ea0e0f82449e57E5e0Ec53449B9184cD374A0"
+spot_revoker = "0x6AA0B72dDC2b35dfaa2eAC9B4453D8bFF8aC7949"
+transfer_drop = "0x09350F89e2D7B6e96bA730783c2d76137B045FEF"
 
 [8453.uint]
 chain_id = 8453
@@ -163,6 +168,7 @@ layerzero_destination_chain_ids = [
 
 [8453.bytes32]
 salt = "0xdf08a9fa957a9ac004f84f3a8ab7318a7be55d59948f46497bd3717865295b61"
+transfer_drop_codehash = "0xbcf3358978e9fbc4fe346fa1939bbd8365c256e718705e7ae7fbc61c1553416c"
 
 [8453.string]
 name = "Base"
