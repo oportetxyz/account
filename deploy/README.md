@@ -169,8 +169,17 @@ What a SpotPolicy grant does not bound, so it is a listing and grant matter:
   standing allowance that the router, or a contract a route can make pull for the account, can
   spend.
 - The loss is measured at book cost. With the attester and the agent key both hostile, a holding
-  worth more than its book cost sells at cost and counts nothing, so the worst case is the limit
-  per period plus the gain above book cost across the book.
+  worth more than its book cost sells at cost and counts no loss. A per-period sell cap bounds
+  this: every sell also counts the book cost of the units it sells, and the period's sells may
+  move at most `limit * sellMultiple` of cost basis (`sellMultiple` is set per grant, 1 to 255).
+  So the worst case per period is the limit, plus the gain above book cost on at most
+  `limit * sellMultiple` of cost basis.
+- The cap binds an honest agent too. It can sell at most `limit * sellMultiple` of cost basis
+  per period, at any price, so a book larger than that takes more than one period to exit.
+- `initData` is `abi.encode(Period, uint64 limit, bool listIsAllow, address feeReceiver,
+  address[] tokens, bytes32 root, uint8 sellMultiple)`. A limit above `type(uint48).max`
+  (about 281 million USDC) reverts `LimitTooLarge`, and a multiple of 0 reverts
+  `ZeroSellMultiple`.
 - A token that refuses a non-zero approve over a non-zero allowance (USDT's rule) cannot be sold
   while the user holds a standing allowance to the router; the user clears it with a root call.
 - A token that refuses `approve(spender, 0)` buys but never sells.

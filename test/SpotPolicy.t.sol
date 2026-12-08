@@ -196,6 +196,8 @@ contract SpotPolicyTest is BaseTest {
     address pin;
     /// @dev The holdings `_init` hands the agent at grant.
     SpotPolicy.Holding[] seeds;
+    /// @dev The sell multiple `_init` grants. 1, the tightest cap, unless a test sets it.
+    uint8 mult = 1;
 
     /// @dev The optional paid fallback, for when our relay does not sponsor: a USDC fee entry,
     /// and the policy re-installed with the relay's fee receiver pinned.
@@ -220,7 +222,7 @@ contract SpotPolicyTest is BaseTest {
     {
         address[] memory list = new address[](1);
         list[0] = token;
-        return abi.encode(period, limit, listIsAllow, pin, list, _root(_leaves()));
+        return abi.encode(period, limit, listIsAllow, pin, list, _root(_leaves()), mult);
     }
 
     function _install(address hook, bytes memory initData)
@@ -864,13 +866,257 @@ contract SpotPolicyTest is BaseTest {
         assertEq(link.balanceOf(d.eoa), 1_000e18);
     }
 
-    /// @dev The bound is at book cost. A holding handed over at a cost below what it now
-    /// fetches sells at its book cost and counts nothing, whatever the market gives.
+    /// @dev The loss is at book cost, and the sell cap bounds what that leaves open. Both
+    /// hostile: 10 WETH worth about 33,333 handed over at a book cost of 1,000, limit 250, sold
+    /// at cost. Each sell counts no loss, but only 250 of cost basis (2.5 WETH) leaves per day;
+    /// the rest waits for the next period.
     function testLossIsMeasuredAtBookCost() public {
         _regrant(250e6, address(weth), 10e18, 1_000e6);
-        _swap(_fair(address(weth), 10e18, address(usdc), 1_000e6));
+        _swapReverts(
+            _fair(address(weth), 10e18, address(usdc), 1_000e6),
+            _sel(SpotPolicy.OverSellCap.selector)
+        );
+        _swapReverts(
+            _fair(address(weth), 2.5e18 + 1, address(usdc), 250e6),
+            _sel(SpotPolicy.OverSellCap.selector)
+        );
+        _swap(_fair(address(weth), 2.5e18, address(usdc), 250e6));
         assertEq(_spent(), 0);
-        assertEq(weth.balanceOf(d.eoa), 0);
+        assertEq(_sold(), 250e6);
+        // Not one more base unit of the book today, at any price.
+        _swapReverts(
+            _fair(address(weth), 1, address(usdc), 1_000e6), _sel(SpotPolicy.OverSellCap.selector)
+        );
+        assertEq(weth.balanceOf(d.eoa), 7.5e18);
+
+        for (uint256 day = 1; day <= 3; ++day) {
+            vm.warp(T0 + day * 1 days);
+            _swap(_fair(address(weth), 2.5e18, address(usdc), 250e6));
+            assertEq(_sold(), 250e6);
+            assertEq(weth.balanceOf(d.eoa), 10e18 - (day + 1) * 2.5e18);
+        }
+        assertEq(_spent(), 0);
+    }
+
+    // ─── The sell cap per period ────────────────────────────────────────
+
+    function _sold() internal view returns (uint256 amount) {
+        (,,,,,,,, uint56 sold) = policy.states(d.eoa, k.keyHash);
+        amount = sold;
+    }
+
+    /// @dev Sells at book cost pass up to exactly `limit * sellMultiple` of cost basis, and the
+    /// next base unit is refused. Flat sells count nothing toward the limit.
+    function testSellsAtCostPassUpToTheCap() public {
+        mult = 3;
+        _regrant(100e6, address(weth), 10e18, 1_000e6);
+        for (uint256 i; i < 3; ++i) {
+            _swap(_fair(address(weth), 1e18, address(usdc), 100e6));
+        }
+        assertEq(_sold(), 300e6);
+        assertEq(_spent(), 0);
+        // One unit of a 7e18-unit, 700-cost row is a share of 1 once rounded up.
+        _swapReverts(
+            _fair(address(weth), 1, address(usdc), 1e6), _sel(SpotPolicy.OverSellCap.selector)
+        );
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        assertEq(units, 7e18);
+        assertEq(cost, 700e6);
+    }
+
+    /// @dev A flat and a profitable sell each add their cost share to `sold` and nothing to
+    /// `spent`; a losing sell adds its loss to `spent` and its share to `sold`.
+    function testSellsCountTheirShareAndOnlyLossesCountTowardTheLimit() public {
+        mult = 10;
+        _regrant(250e6, address(weth), 10e18, 1_000e6);
+        _swap(_fair(address(weth), 1e18, address(usdc), 100e6));
+        assertEq(_sold(), 100e6);
+        assertEq(_spent(), 0);
+        _swap(_fair(address(weth), 1e18, address(usdc), 500e6));
+        assertEq(_sold(), 200e6);
+        assertEq(_spent(), 0);
+        _swap(_fair(address(weth), 1e18, address(usdc), 60e6));
+        assertEq(_sold(), 300e6);
+        assertEq(_spent(), 40e6);
+    }
+
+    /// @dev On a losing sell either counter can refuse. Here the limit refuses while the cap
+    /// has room: 100 bought fills the limit, and a sell losing 1 is refused for the loss alone.
+    function testLosingSellRefusedByTheLimitWithCapRoom() public {
+        mult = 3;
+        _regrant(100e6, address(0), 0, 0);
+        MockPaymentToken link = new MockPaymentToken();
+        _swap(_fair(address(usdc), 100e6, address(link), 10e18));
+        _swapReverts(
+            _fair(address(link), 1e18, address(usdc), 9_999_999),
+            _sel(SpotPolicy.OverLimit.selector)
+        );
+        assertEq(_sold(), 0);
+        // The same sell at cost fits: the cap had the room.
+        _swap(_fair(address(link), 1e18, address(usdc), 10e6));
+        assertEq(_sold(), 10e6);
+        assertEq(_spent(), 100e6);
+    }
+
+    /// @dev Here the cap refuses while the limit has room: 100 of cost sold flat fills a cap of
+    /// 100, and a sell losing its whole share of 1 is refused though the limit has all its room.
+    function testLosingSellRefusedByTheCapWithLimitRoom() public {
+        _regrant(100e6, address(weth), 10e18, 1_000e6);
+        _swap(_fair(address(weth), 1e18, address(usdc), 100e6));
+        assertEq(_sold(), 100e6);
+        // 0.01 WETH has a share of 1 USDC; sold for nothing it loses 1, which the limit takes.
+        _swapReverts(
+            _fair(address(weth), 0.01e18, address(usdc), 0), _sel(SpotPolicy.OverSellCap.selector)
+        );
+        assertEq(_spent(), 0);
+        vm.warp(T0 + 1 days);
+        _swap(_fair(address(weth), 0.01e18, address(usdc), 0));
+        assertEq(_spent(), 1e6);
+        assertEq(_sold(), 1e6);
+    }
+
+    /// @dev Buys never touch `sold`, however much they pay.
+    function testBuysLeaveSoldAlone() public {
+        _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+        uint256 sold = _sold();
+        assertGt(sold, 0);
+        _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
+        _swap(_fair(address(usdc), 150e6, address(weth), 0.045e18));
+        assertEq(_spent(), 250e6);
+        assertEq(_sold(), sold);
+    }
+
+    /// @dev A buy that opens a new period resets `sold` with `spent`: the whole cap is back.
+    function testBuyInNewPeriodResetsSold() public {
+        _regrant(100e6, address(weth), 10e18, 1_000e6);
+        _swap(_fair(address(weth), 1e18, address(usdc), 100e6));
+        _swapReverts(
+            _fair(address(weth), 1, address(usdc), 1e6), _sel(SpotPolicy.OverSellCap.selector)
+        );
+        vm.warp(T0 + 1 days);
+        _swap(_fair(address(usdc), 1e6, address(weth), 0.0003e18));
+        assertEq(_sold(), 0);
+        assertEq(_spent(), 1e6);
+        (, uint128 units, uint64 cost) = _row(address(weth));
+        // A whole cap of cost basis, at the row's new average cost.
+        uint256 x = uint256(units) * 100e6 / cost;
+        _swap(_fair(address(weth), x, address(usdc), 100e6));
+        assertLe(_sold(), 100e6);
+        assertGe(_sold(), 100e6 - 1);
+    }
+
+    /// @dev A sell that opens a new period resets `spent` with `sold`: the whole limit is back.
+    function testSellInNewPeriodResetsSpent() public {
+        _swap(_fair(address(usdc), 250e6, address(weth), 0.075e18));
+        _swapReverts(
+            _fair(address(usdc), 1e6, address(weth), 0.0003e18), _sel(SpotPolicy.OverLimit.selector)
+        );
+        vm.warp(T0 + 1 days);
+        _swap(_fair(address(weth), 0.03e18, address(usdc), 100e6));
+        assertEq(_spent(), 0);
+        assertGt(_sold(), 0);
+        _swap(_fair(address(usdc), 250e6, address(weth), 0.075e18));
+        assertEq(_spent(), 250e6);
+    }
+
+    /// @dev A multiple of zero would make a grant that never sells; a limit past 48 bits would
+    /// not fit its field. Both are refused at install; the largest limit that fits installs.
+    function testInstallRefusesZeroMultipleAndOversizedLimit() public {
+        mult = 0;
+        bytes memory zero = _init(SpotPolicy.Period.Day, 250e6, false, address(pepe));
+        vm.prank(d.eoa);
+        vm.expectRevert(SpotPolicy.ZeroSellMultiple.selector);
+        policy.onInstall(k.keyHash, zero);
+
+        mult = 1;
+        bytes memory big =
+            _init(SpotPolicy.Period.Day, uint256(type(uint48).max) + 1, false, address(pepe));
+        vm.prank(d.eoa);
+        vm.expectRevert(SpotPolicy.LimitTooLarge.selector);
+        policy.onInstall(k.keyHash, big);
+
+        mult = 255;
+        _regrant(type(uint48).max, address(0), 0, 0);
+        (uint48 limit,,,,,,, uint8 m,) = policy.states(d.eoa, k.keyHash);
+        assertEq(limit, type(uint48).max);
+        assertEq(m, 255);
+    }
+
+    /// @dev The largest cap, 255 times the largest limit, is counted without overflow.
+    function testLargestCapCounts() public {
+        mult = 255;
+        uint64 cost = uint64(uint256(type(uint48).max) * 255);
+        _regrant(type(uint48).max, address(weth), 10e18, cost);
+        _swap(_fair(address(weth), 10e18, address(usdc), cost));
+        assertEq(_sold(), cost);
+        assertEq(_spent(), 0);
+    }
+
+    /// @dev A re-install starts `sold` from zero, as it does `spent`.
+    function testRegrantResetsSold() public {
+        _regrant(100e6, address(weth), 10e18, 1_000e6);
+        _swap(_fair(address(weth), 1e18, address(usdc), 100e6));
+        assertEq(_sold(), 100e6);
+        _regrant(100e6, address(weth), 9e18, 900e6);
+        assertEq(_sold(), 0);
+        _swap(_fair(address(weth), 1e18, address(usdc), 100e6));
+        assertEq(_sold(), 100e6);
+    }
+
+    /// @dev Random buys and sells at any price inside one day, with any multiple: the cost
+    /// shares sold never pass `limit * sellMultiple`, buys plus losses never pass the limit, and
+    /// each swap is refused exactly when a plain model says one of the two would pass.
+    function testFuzzSoldAndSpentAgainstModel(uint256 seed, uint8 m) public {
+        mult = uint8(bound(m, 1, 4));
+        uint256 limit = 300e6;
+        _regrant(limit, address(weth), 10e18, 2_000e6);
+        uint256 cap = limit * mult;
+        uint256 u = 10e18;
+        uint256 c = 2_000e6;
+        uint256 spent;
+        uint256 sold;
+        for (uint256 i; i < 12; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(seed, i)));
+            uint256 r1 = uint128(r >> 8);
+            uint256 r2 = r >> 136;
+            SwapArgs memory a;
+            uint256 counted;
+            uint256 share;
+            if (u == 0 || r & 3 == 0) {
+                uint256 pay = bound(r1, 1, 200e6);
+                usdc.mint(d.eoa, pay);
+                a = _fair(address(usdc), pay, address(weth), 0);
+                a.payOut = bound(r2, 1, 1e18);
+                counted = pay;
+            } else {
+                uint256 x = bound(r1, 1, u);
+                share = (c * x + u - 1) / u;
+                uint256 got = bound(r2, 0, 2 * share + 1);
+                a = _fair(address(weth), x, address(usdc), 0);
+                a.payOut = got;
+                counted = share > got ? share - got : 0;
+            }
+            if (spent + counted > limit) {
+                _swapReverts(a, _sel(SpotPolicy.OverLimit.selector));
+            } else if (sold + share > cap) {
+                _swapReverts(a, _sel(SpotPolicy.OverSellCap.selector));
+            } else {
+                _swap(a);
+                spent += counted;
+                sold += share;
+                if (a.tokenIn == address(usdc)) {
+                    u += a.payOut;
+                    c += a.amountIn;
+                } else {
+                    u -= a.amountIn;
+                    c -= share;
+                }
+            }
+            assertEq(_spent(), spent);
+            assertEq(_sold(), sold);
+            assertLe(_sold(), cap);
+            assertLe(_spent(), limit);
+        }
     }
 
     /// @dev A leaked attester key used to keep working with no stop. Now the
@@ -905,7 +1151,7 @@ contract SpotPolicyTest is BaseTest {
     }
 
     function _epoch() internal view returns (uint256 e) {
-        (,,,, uint32 epoch,,) = policy.states(d.eoa, k.keyHash);
+        (,,,, uint32 epoch,,,,) = policy.states(d.eoa, k.keyHash);
         e = epoch;
     }
 
@@ -947,7 +1193,7 @@ contract SpotPolicyTest is BaseTest {
     function testFuzzDilutionNeverPays(uint256 dExtra) public {
         dExtra = bound(dExtra, 0, 20e18);
         uint64 c = 30_000e6;
-        _regrant(1e15, address(weth), 10e18, c);
+        _regrant(type(uint48).max, address(weth), 10e18, c);
         SwapArgs memory buy = _fair(address(usdc), 1e6, address(weth), 0);
         buy.payOut = dExtra;
         _swap(buy);
@@ -1016,7 +1262,7 @@ contract SpotPolicyTest is BaseTest {
 
     /// @dev A leaf the passkey never signed: 10 WETH at a cost of 1, then dumped.
     function testForgedLeafRefused() public {
-        _regrant(1e15, address(weth), 10e18, 33_333e6);
+        _regrant(type(uint48).max, address(weth), 10e18, 33_333e6);
         SwapArgs memory a = _fair(address(weth), 10e18, address(usdc), 1);
         a.claim = abi.encode(uint128(10e18), uint64(1), new bytes32[](0));
         _swapReverts(a, abi.encodeWithSelector(SpotPolicy.BadClaim.selector, address(weth)));
@@ -1025,7 +1271,7 @@ contract SpotPolicyTest is BaseTest {
     /// @dev The same leaf claimed twice would double the book, and a later deposit would then
     /// be sellable.
     function testReplayedLeafRefused() public {
-        _regrant(1e15, address(weth), 10e18, 33_333e6);
+        _regrant(type(uint48).max, address(weth), 10e18, 33_333e6);
         bytes memory claim = _claimFor(0);
         _swap(_fair(address(weth), 1e18, address(usdc), 1));
         SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
@@ -1035,9 +1281,9 @@ contract SpotPolicyTest is BaseTest {
 
     /// @dev A leaf from the previous grant, after a re-grant that hands over nothing.
     function testOldGrantLeafRefused() public {
-        _regrant(1e15, address(weth), 10e18, 33_333e6);
+        _regrant(type(uint48).max, address(weth), 10e18, 33_333e6);
         bytes memory claim = _claimFor(0);
-        _regrant(1e15, address(0), 0, 0);
+        _regrant(type(uint48).max, address(0), 0, 0);
         SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
         a.claim = claim;
         _swapReverts(a, abi.encodeWithSelector(SpotPolicy.BadClaim.selector, address(weth)));
@@ -1046,12 +1292,12 @@ contract SpotPolicyTest is BaseTest {
     /// @dev A valid leaf and proof from another key's grant on the same account, and from
     /// another account's tree.
     function testOtherKeyOrAccountLeafRefused() public {
-        _regrant(1e15, address(0), 0, 0);
+        _regrant(type(uint48).max, address(0), 0, 0);
         PassKey memory k1 = k;
         k = _randomSecp256k1PassKey();
         delete seeds;
         seeds.push(SpotPolicy.Holding(address(weth), 10e18, 1e6));
-        _runRoot(d, _grantCalls(SpotPolicy.Period.Day, 1e15, address(policy)));
+        _runRoot(d, _grantCalls(SpotPolicy.Period.Day, type(uint48).max, address(policy)));
         bytes memory otherKey = _claimFor(0);
         k = k1;
         delete seeds;
@@ -1087,7 +1333,7 @@ contract SpotPolicyTest is BaseTest {
 
     /// @dev The agent bought the token before claiming its leaf: both add up, never twice.
     function testBuyBeforeClaimAddsUp() public {
-        _regrant(1e15, address(weth), 10e18, 30_000e6);
+        _regrant(type(uint48).max, address(weth), 10e18, 30_000e6);
         _swap(_fair(address(usdc), 100e6, address(weth), 0.03e18));
         assertFalse(_claimed(address(weth)));
         bytes memory claim = _claimFor(0);
@@ -1120,7 +1366,10 @@ contract SpotPolicyTest is BaseTest {
         _runRoot(
             d,
             _one(
-                _install(address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe)))
+                _install(
+                    address(policy),
+                    _init(SpotPolicy.Period.Day, type(uint48).max, false, address(pepe))
+                )
             )
         );
         SwapArgs memory a = _fair(address(weth), 1e18, address(usdc), 1);
@@ -1140,7 +1389,10 @@ contract SpotPolicyTest is BaseTest {
         _runRoot(
             d,
             _one(
-                _install(address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe)))
+                _install(
+                    address(policy),
+                    _init(SpotPolicy.Period.Day, type(uint48).max, false, address(pepe))
+                )
             )
         );
         SwapArgs memory buy = _fair(address(usdc), 1e6, address(weth), 0.0003e18);
@@ -1166,7 +1418,7 @@ contract SpotPolicyTest is BaseTest {
         uint96[4] memory gots,
         uint8[4] memory pcts
     ) public {
-        _regrant(1e18, address(0), 0, 0);
+        _regrant(type(uint48).max, address(0), 0, 0);
         MockPaymentToken link = new MockPaymentToken();
         uint256 u;
         uint256 c;
@@ -2333,7 +2585,10 @@ contract SpotPolicyTest is BaseTest {
         for (uint256 j; j < ns.length; ++j) {
             _seedN(ns[j]);
             ERC7821.Call[] memory c = _one(
-                _install(address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe)))
+                _install(
+                    address(policy),
+                    _init(SpotPolicy.Period.Day, type(uint48).max, false, address(pepe))
+                )
             );
             uint256 nonce = d.d.getNonce(0);
             bytes memory data =
@@ -2364,7 +2619,8 @@ contract SpotPolicyTest is BaseTest {
                 d,
                 _one(
                     _install(
-                        address(policy), _init(SpotPolicy.Period.Day, 1e15, false, address(pepe))
+                        address(policy),
+                        _init(SpotPolicy.Period.Day, type(uint48).max, false, address(pepe))
                     )
                 )
             );
@@ -2797,7 +3053,7 @@ contract SpotPolicyTest is BaseTest {
         );
         _runRoot(d, g);
         assertEq(GuardedExecutor(payable(d.eoa)).policyOf(k.keyHash), address(0));
-        (,,, bool installed,,,) = policy.states(d.eoa, k.keyHash);
+        (,,, bool installed,,,,,) = policy.states(d.eoa, k.keyHash);
         assertTrue(installed);
 
         ERC7821.Call[] memory swap = _swapCalls(_fair(address(usdc), 1e6, address(weth), 1));
@@ -2973,7 +3229,7 @@ contract SpotPolicyTest is BaseTest {
         (ok,) = f.call(
             abi.encodeCall(
                 SpotPolicy.onInstall,
-                (k.keyHash, _init(SpotPolicy.Period.Day, type(uint64).max, false, address(pepe)))
+                (k.keyHash, _init(SpotPolicy.Period.Day, type(uint48).max, false, address(pepe)))
             )
         );
         // FakeAccount has no getKey, but context key is non-zero, so the admin check reverts.
@@ -2983,7 +3239,7 @@ contract SpotPolicyTest is BaseTest {
         assertEq(units, 0);
         assertEq(_spent(), 0);
         assertFalse(policy.quoteUsed(d.eoa, k.keyHash, attestations));
-        (uint64 limit,,,,,,) = policy.states(d.eoa, k.keyHash);
+        (uint48 limit,,,,,,,,) = policy.states(d.eoa, k.keyHash);
         assertEq(limit, 250e6);
     }
 

@@ -15,7 +15,8 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// @title SpotPolicy
 /// @notice A session key's swaps: one token in, one out, USDC on exactly one side, through one
 /// pinned router, at no worse than an attested minimum out, inside a USDC limit per day or month.
-/// A buy counts the USDC it pays; a sell counts only its loss against the book cost.
+/// A buy counts the USDC it pays; a sell counts only its loss against the book cost, and the
+/// book cost of what it sells counts toward a per-period sell cap of `limit * sellMultiple`.
 /// USDC, the router and the attester are fixed per deployment. Each (account, key) has one packed
 /// slot; list rows are keyed by the install epoch, so a re-grant starts from empty rows. Rows are
 /// written only by `onInstall`, which needs an admin key in the account's context.
@@ -31,17 +32,20 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// account holding no standing allowance the router, or a contract a route can make pull for
 /// the account, can spend.
 /// A sell's loss is measured at book cost: with the attester and the agent key both hostile, a
-/// holding worth more than its book cost sells at cost and counts nothing, so the worst case is
-/// the limit per period plus the gain above book cost across the book.
+/// holding worth more than its book cost sells at cost and counts no loss. The sell cap bounds
+/// that: the worst case per period is the limit plus the gain above book cost on at most
+/// `limit * sellMultiple` of cost basis. The cap binds an honest agent too: it sells at most that
+/// much cost basis per period, so a larger book takes more than one period to exit.
 contract SpotPolicy is IPolicyHook {
     enum Period {
         Day,
         Month
     }
 
-    /// @dev One slot. USDC amounts fit 64 bits (1.8e13 USDC at 6 decimals).
+    /// @dev One slot. The limit and what it counts fit 48 bits (2.8e8 USDC at 6 decimals); `sold`
+    /// fits 56, as it never passes 255 times the limit.
     struct State {
-        uint64 limit;
+        uint48 limit;
         Period period;
         /// @dev True: only listed tokens. False: any token except listed ones (a blacklist).
         bool listIsAllow;
@@ -50,7 +54,11 @@ contract SpotPolicy is IPolicyHook {
         /// install it was signed for.
         uint32 epoch;
         uint40 periodStart;
-        uint64 spent;
+        uint48 spent;
+        /// @dev The sell cap is `limit * sellMultiple` of book cost per period; 1 to 255.
+        uint8 sellMultiple;
+        /// @dev Book cost of the units sold in the period of the last swap.
+        uint56 sold;
     }
 
     /// @dev A holding the user hands the agent at grant, signed by the passkey with the grant.
@@ -101,6 +109,12 @@ contract SpotPolicy is IPolicyHook {
     error SpentTooMuch();
     error BelowMinOut();
     error OverLimit();
+    /// @dev The sells of the period would move more than `limit * sellMultiple` of book cost.
+    error OverSellCap();
+    /// @dev A grant with a sell multiple of zero could never sell.
+    error ZeroSellMultiple();
+    /// @dev The limit does not fit the 48 bits it is kept in.
+    error LimitTooLarge();
     error FeeReceiverNotPinned();
     error PolicyRevoked();
     error NotInBook(address token);
@@ -175,9 +189,10 @@ contract SpotPolicy is IPolicyHook {
     }
 
     /// @dev `initData` is `abi.encode(Period, uint64 limit, bool listIsAllow,
-    /// address feeReceiver, address[] listed, bytes32 holdingsRoot)`. The root commits to what
-    /// the agent may sell of the user's holdings (all, some or none, the user's choice); each
-    /// leaf enters the book on the first sell of its token.
+    /// address feeReceiver, address[] listed, bytes32 holdingsRoot, uint8 sellMultiple)`. The root
+    /// commits to what the agent may sell of the user's holdings (all, some or none, the user's
+    /// choice); each leaf enters the book on the first sell of its token. The limit must fit 48
+    /// bits and the multiple be at least 1.
     function onInstall(bytes32 keyHash, bytes calldata initData) external {
         if (revoked) revert PolicyRevoked();
         _requireAdminContext();
@@ -187,12 +202,16 @@ contract SpotPolicy is IPolicyHook {
             bool listIsAllow,
             address receiver,
             address[] memory tokens,
-            bytes32 root
-        ) = abi.decode(initData, (Period, uint64, bool, address, address[], bytes32));
+            bytes32 root,
+            uint8 sellMultiple
+        ) = abi.decode(initData, (Period, uint64, bool, address, address[], bytes32, uint8));
+        if (limit > type(uint48).max) revert LimitTooLarge();
+        if (sellMultiple == 0) revert ZeroSellMultiple();
         feeReceiver[msg.sender][keyHash] = receiver;
         State storage st = states[msg.sender][keyHash];
         uint32 e = st.epoch + 1;
-        states[msg.sender][keyHash] = State(limit, period, listIsAllow, true, e, 0, 0);
+        states[msg.sender][keyHash] =
+            State(SafeCastLib.toUint48(limit), period, listIsAllow, true, e, 0, 0, sellMultiple, 0);
         mapping(address => Row) storage r = rows[msg.sender][keyHash][e];
         for (uint256 i; i < tokens.length; ++i) {
             r[tokens[i]].listed = true;
@@ -355,22 +374,26 @@ contract SpotPolicy is IPolicyHook {
         internal
     {
         State storage st = states[msg.sender][keyHash];
-        _count(st, _moveBook(rows[msg.sender][keyHash][st.epoch], token, isBuy, units, usdc));
+        (uint256 counted, uint256 share) =
+            _moveBook(rows[msg.sender][keyHash][st.epoch], token, isBuy, units, usdc);
+        _count(st, counted, share);
     }
 
-    /// @dev Moves the token's row by measured amounts and returns what the limit counts: the
-    /// USDC paid on a buy; on a sell only its loss, the book cost of the units sold less the
-    /// USDC received, floored at zero. So a dumped price counts what the units cost, while a
-    /// flat or profitable sell counts nothing and a key that bought to its limit can still exit.
-    /// Value an agent can destroy per period is bounded by the limit at book cost. A sell that
-    /// measures zero units moved nothing out of the account's token in, so it counts nothing.
+    /// @dev Moves the token's row by measured amounts and returns what the limit counts and the
+    /// book cost share sold. The limit counts the USDC paid on a buy; on a sell only its loss,
+    /// the book cost of the units sold less the USDC received, floored at zero. So a dumped
+    /// price counts what the units cost, while a flat or profitable sell counts nothing and a key
+    /// that bought to its limit can still exit. The share counts toward the sell cap whatever
+    /// the price, so a sell at cost of units worth more still moves only a slice per period. A
+    /// sell that measures zero units moved nothing out of the account's token in, so it counts
+    /// nothing toward either.
     function _moveBook(
         mapping(address => Row) storage book,
         address token,
         bool isBuy,
         uint256 units,
         uint256 usdc
-    ) internal returns (uint256) {
+    ) internal returns (uint256 counted, uint256 share) {
         Row memory r = book[token];
         if (isBuy) {
             book[token] = Row(
@@ -380,12 +403,12 @@ contract SpotPolicy is IPolicyHook {
                 SafeCastLib.toUint128(r.units + units),
                 SafeCastLib.toUint64(r.cost + usdc)
             );
-            return usdc;
+            return (usdc, 0);
         }
         if (units > r.units) revert NotInBook(token);
-        if (units == 0) return 0;
+        if (units == 0) return (0, 0);
         // Rounded up, so dust sells never count less than one sell of their sum.
-        uint256 share = FixedPointMathLib.fullMulDivUp(r.cost, units, r.units);
+        share = FixedPointMathLib.fullMulDivUp(r.cost, units, r.units);
         book[token] = Row(
             r.listed,
             true,
@@ -393,7 +416,7 @@ contract SpotPolicy is IPolicyHook {
             SafeCastLib.toUint128(r.units - units),
             SafeCastLib.toUint64(r.cost - share)
         );
-        return share > usdc ? share - usdc : 0;
+        counted = share > usdc ? share - usdc : 0;
     }
 
     /// @dev Returns the start of the day (UTC) or calendar month holding `timestamp`.
@@ -567,11 +590,18 @@ contract SpotPolicy is IPolicyHook {
         if (signer == address(0) || signer != ATTESTER) revert BadAttestation();
     }
 
-    function _count(State storage st, uint256 usdc) internal {
-        uint256 start = periodStart(st.period, block.timestamp);
-        uint256 total = (st.periodStart < start ? 0 : st.spent) + usdc;
-        if (total > st.limit) revert OverLimit();
+    /// @dev `usdc` counts against the limit and `share` against the sell cap. The first swap of
+    /// a new period, buy or sell, resets both counters. Both live in the key's one slot.
+    function _count(State storage st, uint256 usdc, uint256 share) internal {
+        State memory s = st;
+        uint256 start = periodStart(s.period, block.timestamp);
+        bool fresh = s.periodStart < start;
+        uint256 total = (fresh ? 0 : s.spent) + usdc;
+        if (total > s.limit) revert OverLimit();
+        uint256 sold = (fresh ? 0 : s.sold) + share;
+        if (sold > uint256(s.limit) * s.sellMultiple) revert OverSellCap();
         st.periodStart = SafeCastLib.toUint40(start);
-        st.spent = SafeCastLib.toUint64(total);
+        st.spent = SafeCastLib.toUint48(total);
+        st.sold = SafeCastLib.toUint56(sold);
     }
 }
