@@ -438,6 +438,11 @@ abstract contract TransferPolicyBase is BaseTest {
         (,,, e,,,) = policy.states(d.eoa, k.keyHash);
     }
 
+    /// @dev The key's current root, which keys its remembered contacts and rates.
+    function _rootNow() internal view returns (bytes32) {
+        return policy.roots(d.eoa, k.keyHash, _epoch());
+    }
+
     function _spent() internal view returns (uint256) {
         return policy.spentOf(d.eoa, k.keyHash);
     }
@@ -465,7 +470,7 @@ abstract contract TransferPolicyBase is BaseTest {
     function _autoClaims(S[] memory s) internal view returns (TransferPolicy.Claim[] memory c) {
         L[] memory t = _tree();
         bytes32[][] memory lv = _levels(_hashes(t));
-        uint256 e = _epoch();
+        bytes32 e = _rootNow();
         c = new TransferPolicy.Claim[](2 * s.length);
         uint256 n;
         for (uint256 i; i < s.length; ++i) {
@@ -608,8 +613,8 @@ contract TransferPolicyTest is TransferPolicyBase {
         assertEq(weth.balanceOf(BOB), 0.01e18);
         assertEq(CAROL.balance, 0.01 ether);
         assertEq(_spent(), 100e6 + 30e6 + 30e6);
-        assertTrue(policy.recipients(d.eoa, k.keyHash, _epoch(), ALICE));
-        assertEq(policy.rates(d.eoa, k.keyHash, _epoch(), address(weth)), ETH_RATE);
+        assertTrue(policy.recipients(d.eoa, k.keyHash, _rootNow(), ALICE));
+        assertEq(policy.rates(d.eoa, k.keyHash, _rootNow(), address(weth)), ETH_RATE);
 
         // Remembered: the second batch's declare carries no claims.
         ERC7821.Call[] memory again = _batch(_s(address(usdc), ALICE, 1e6));
@@ -717,7 +722,7 @@ contract TransferPolicyTest is TransferPolicyBase {
         b[0] = _declare(c);
         b[1] = _sendCall(S(address(weth), ALICE, 0.01e18));
         _runAgent(b);
-        assertEq(policy.rates(d.eoa, k.keyHash, _epoch(), address(weth)), ETH_RATE);
+        assertEq(policy.rates(d.eoa, k.keyHash, _rootNow(), address(weth)), ETH_RATE);
         assertEq(_spent(), 60e6);
         assertEq(weth.balanceOf(ALICE), 0.02e18);
     }
@@ -1957,6 +1962,243 @@ contract TransferPolicyTest is TransferPolicyBase {
         s[1] = S(NATIVE, address(contact), 0.001 ether);
         _runAgentFails(_batch(s));
         assertEq(ALICE.balance, 0);
+        assertEq(_spent(), 0);
+    }
+
+    // ─── setRoot: contacts and rates change without a re-grant ──────────
+
+    function _setRootCall(bytes32 keyHash, bytes32 root)
+        internal
+        view
+        returns (ERC7821.Call memory c)
+    {
+        c.to = address(policy);
+        c.data = abi.encodeCall(TransferPolicy.setRoot, (keyHash, root));
+    }
+
+    /// @dev Points the test's tree at `t` and has the passkey set its root.
+    function _setRoot(L[] memory t) internal {
+        delete tree;
+        for (uint256 i; i < t.length; ++i) {
+            tree.push(t[i]);
+        }
+        _runRoot(d, _one(_setRootCall(k.keyHash, _root(_hashes(t)))));
+    }
+
+    /// @dev BOB and a new contact SAVINGS; USDC; WETH at 4,000 instead of 3,000; no ALICE,
+    /// no ETH, no PEPE.
+    function _treeB() internal view returns (L[] memory t) {
+        t = new L[](4);
+        t[0] = L(BOB, 0);
+        t[1] = L(SAVINGS, 0);
+        t[2] = L(address(usdc), 1e18);
+        t[3] = L(address(weth), 4000e6);
+    }
+
+    /// @dev Only an admin context reaches `setRoot`: the agent neither alone nor inside its own
+    /// batch, nor another hooked key, nor a plain session key with a wildcard scope.
+    function testSetRootOnlyFromAnAdminContext() public {
+        bytes32 attackerRoot = _root(_hashes(_treeB()));
+        ERC7821.Call memory c = _setRootCall(k.keyHash, attackerRoot);
+        _agentReverts(_one(c), _sel(TransferPolicy.BadShape.selector));
+        ERC7821.Call[] memory extra = new ERC7821.Call[](1);
+        extra[0] = c;
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6), extra), _sel(TransferPolicy.BadShape.selector)
+        );
+
+        PassKey memory k2 = _agentKey();
+        _runRoot(d, _grantCalls(k2, _tree(), CAP, 0, address(0), new bytes32[](0)));
+        _keyReverts(k2, _one(c), _sel(TransferPolicy.BadShape.selector));
+
+        PassKey memory other = _randomSecp256k1PassKey();
+        ERC7821.Call[] memory g = new ERC7821.Call[](2);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, other.k);
+        g[1].data = abi.encodeWithSelector(
+            GuardedExecutor.setCanExecute.selector, other.keyHash, _ANY_TARGET, _ANY_FN_SEL, true
+        );
+        _runRoot(d, g);
+        _keyReverts(other, _one(c), _sel(TransferPolicy.NotAdmin.selector));
+
+        // Straight from an address that is not an account it reverts; rows are per caller anyway.
+        vm.prank(ATTACKER);
+        vm.expectRevert();
+        policy.setRoot(k.keyHash, attackerRoot);
+        assertTrue(_rootNow() != attackerRoot);
+
+        // A super admin session key may, as the passkey may.
+        PassKey memory admin = _randomSecp256k1PassKey();
+        admin.k.isSuperAdmin = true;
+        g = new ERC7821.Call[](1);
+        g[0].data = abi.encodeWithSelector(IthacaAccount.authorize.selector, admin.k);
+        _runRoot(d, g);
+        _runRootKey(admin, _one(c));
+        assertEq(_rootNow(), attackerRoot);
+    }
+
+    function _runRootKey(PassKey memory key, ERC7821.Call[] memory calls) internal {
+        d.d.execute(_ERC7821_BATCH_EXECUTION_MODE, _signed(key, calls, d.d.getNonce(0)));
+    }
+
+    /// @dev On a key with no installed grant: never installed, and uninstalled.
+    function testSetRootNeedsAnInstalledKey() public {
+        bytes32 r = _root(_hashes(_treeB()));
+        _rootReverts(
+            _one(_setRootCall(bytes32(uint256(1)), r)), _sel(TransferPolicy.NotConfigured.selector)
+        );
+        ERC7821.Call memory u;
+        u.to = address(policy);
+        u.data = abi.encodeCall(TransferPolicy.onUninstall, (k.keyHash));
+        _runRoot(d, _one(u));
+        _rootReverts(_one(_setRootCall(k.keyHash, r)), _sel(TransferPolicy.NotConfigured.selector));
+    }
+
+    function _view(bytes memory call) internal view returns (bytes memory ret) {
+        bool ok;
+        (ok, ret) = address(policy).staticcall(call);
+        assertTrue(ok);
+    }
+
+    /// @dev Everything but the root survives, and the period count runs on across the update.
+    function testSetRootKeepsCountCapsListsAndGrant() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        bytes32[] memory h = new bytes32[](1);
+        h[0] = policy.dropHash(address(usdc), to, amounts);
+        _regrant(_tree(), CAP, 150e6, RELAY_FEE, h);
+        _send(_s(address(usdc), BOB, 100e6));
+        bytes memory st = _view(abi.encodeCall(policy.states, (d.eoa, k.keyHash)));
+        bytes memory grant = _view(abi.encodeCall(policy.grants, (d.eoa, k.keyHash)));
+        uint256 e = _epoch();
+
+        _setRoot(_treeB());
+
+        // Cap, period, installed, epoch, period start, spent and per-send cap; fee receiver
+        // and end.
+        assertEq(_view(abi.encodeCall(policy.states, (d.eoa, k.keyHash))), st);
+        assertEq(_view(abi.encodeCall(policy.grants, (d.eoa, k.keyHash))), grant);
+        assertEq(_spent(), 100e6);
+        assertEq(policy.drops(d.eoa, k.keyHash, e, h[0]), 1);
+
+        // The count goes on from 100: the per-send cap holds, the drop approved before runs.
+        _agentReverts(
+            _batch(_s(address(usdc), BOB, 151e6)), _sel(TransferPolicy.OverPerTransfer.selector)
+        );
+        _send(_s(address(usdc), BOB, 150e6));
+        _runAgent(_dropCalls(address(usdc), to, amounts));
+        assertEq(_spent(), 253e6);
+        _send(_s(address(usdc), SAVINGS, 150e6));
+        _send(_s(address(usdc), SAVINGS, 97e6));
+        assertEq(_spent(), CAP);
+        _agentReverts(_batch(_s(address(usdc), BOB, 1)), _sel(TransferPolicy.OverCap.selector));
+    }
+
+    /// @dev After the update only the new root counts: a remembered contact it lacks is refused
+    /// at once, a token it rates again uses the new rate (and its proof attached twice passes),
+    /// a token it drops is refused.
+    function testSetRootOnlyNewRootCounts() public {
+        S[] memory s = new S[](2);
+        s[0] = S(address(weth), ALICE, 0.01e18);
+        s[1] = S(address(pepe), BOB, 1e18);
+        _send(s);
+        assertEq(_spent(), 30e6 + 1);
+
+        _setRoot(_treeB());
+
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.RecipientNotAllowed.selector, ALICE)
+        );
+        _agentReverts(
+            _batch(_s(address(pepe), BOB, 1e18)),
+            abi.encodeWithSelector(TransferPolicy.TokenNotAllowed.selector, address(pepe))
+        );
+        _agentReverts(
+            _batch(_s(NATIVE, BOB, 0.01 ether)),
+            abi.encodeWithSelector(TransferPolicy.TokenNotAllowed.selector, NATIVE)
+        );
+        // The old root's proof for ALICE no longer verifies.
+        TransferPolicy.Claim[] memory c = new TransferPolicy.Claim[](1);
+        ERC7821.Call[] memory b = new ERC7821.Call[](2);
+        b[1] = _sendCall(S(address(usdc), ALICE, 1e6));
+        c[0] = _claimIn(_treeA(), ALICE, 0);
+        b[0] = _declare(c);
+        _agentReverts(b, abi.encodeWithSelector(TransferPolicy.BadClaim.selector, ALICE));
+
+        _send(_s(address(weth), BOB, 0.01e18));
+        assertEq(policy.rates(d.eoa, k.keyHash, _rootNow(), address(weth)), 4000e6);
+        assertEq(_spent(), 30e6 + 1 + 40e6);
+        c[0] = _claimIn(_tree(), address(weth), 4000e6);
+        b[0] = _declare(c);
+        b[1] = _sendCall(S(address(weth), BOB, 0.01e18));
+        _runAgent(b);
+        assertEq(_spent(), 30e6 + 1 + 80e6);
+    }
+
+    function _treeA() internal view returns (L[] memory t) {
+        t = new L[](9);
+        t[0] = L(ALICE, 0);
+        t[1] = L(BOB, 0);
+        t[2] = L(CAROL, 0);
+        t[3] = L(address(contact), 0);
+        t[4] = L(address(usdc), 1e18);
+        t[5] = L(address(weth), ETH_RATE);
+        t[6] = L(NATIVE, ETH_RATE);
+        t[7] = L(address(pepe), 1);
+        t[8] = L(address(hooky), 1e18);
+    }
+
+    /// @dev A to B and back to A: what was proven under A holds again with no proof, at A's
+    /// rates, and B's additions are gone.
+    function testSetRootAToBAndBack() public {
+        assertEq(_rootNow(), _root(_hashes(_treeA())));
+        _send(_s(address(weth), ALICE, 0.01e18));
+        _setRoot(_treeB());
+        _send(_s(address(weth), SAVINGS, 0.01e18));
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.RecipientNotAllowed.selector, ALICE)
+        );
+
+        _setRoot(_treeA());
+        ERC7821.Call[] memory again = _batch(_s(address(weth), ALICE, 0.01e18));
+        assertEq(
+            again[0].data, abi.encodeCall(TransferPolicy.declare, (new TransferPolicy.Claim[](0)))
+        );
+        _runAgent(again);
+        assertEq(_spent(), 30e6 + 40e6 + 30e6);
+        _agentReverts(
+            _batch(_s(address(usdc), SAVINGS, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.RecipientNotAllowed.selector, SAVINGS)
+        );
+    }
+
+    /// @dev A zero root, from `setRoot` or at install, proves nothing: no contact, no rate, so
+    /// neither a send nor an approved drop passes.
+    function testZeroRootSendsAndDropsNothing() public {
+        (address[] memory to, uint256[] memory amounts) = _list(3, 1e6);
+        _approveDrop(address(usdc), to, amounts);
+        _setRoot(new L[](0));
+        assertEq(_rootNow(), bytes32(0));
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.RecipientNotAllowed.selector, ALICE)
+        );
+        _agentReverts(
+            _dropCalls(address(usdc), to, amounts),
+            abi.encodeWithSelector(TransferPolicy.TokenNotAllowed.selector, address(usdc))
+        );
+
+        bytes32[] memory h = new bytes32[](1);
+        h[0] = policy.dropHash(address(usdc), to, amounts);
+        _regrant(new L[](0), CAP, 0, address(0), h);
+        _agentReverts(
+            _batch(_s(address(usdc), ALICE, 1e6)),
+            abi.encodeWithSelector(TransferPolicy.RecipientNotAllowed.selector, ALICE)
+        );
+        _agentReverts(
+            _dropCalls(address(usdc), to, amounts),
+            abi.encodeWithSelector(TransferPolicy.TokenNotAllowed.selector, address(usdc))
+        );
         assertEq(_spent(), 0);
     }
 }

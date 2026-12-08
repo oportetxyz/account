@@ -31,12 +31,17 @@ contract TransferForwarder {
     function warp(uint256 seed) external {
         t.handleWarp(seed);
     }
+
+    function setRoot(uint256 seed) external {
+        t.handleSetRoot(seed);
+    }
 }
 
 /// @dev Two hooked keys on one account, each with its own contacts, rates, fee receiver, drop
 /// lists and cap. The fuzzer has either key send to anyone in a shared pool (its own contacts,
 /// the other key's, strangers), run its own lists, the other key's or an unapproved one, pay
-/// intent fees to either receiver, while the root approves more drops and time moves. Every
+/// intent fees to either receiver, while the root approves more drops, swaps either key's root
+/// between two contact and rate sets with `setRoot`, and time moves. Every
 /// landed batch is checked against what that key may do, from balances alone.
 contract TransferPolicyInvariantsTest is TransferPolicyBase {
     address constant DAVE = address(0xDA7E);
@@ -56,6 +61,8 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
     mapping(uint256 key => mapping(uint256 start => uint256)) counted;
     mapping(uint256 key => mapping(address => bool)) allowed;
     uint256 warped;
+    /// @dev Which of its two trees each key's root is set to.
+    uint256[2] variant;
 
     string violation;
     uint256 landed;
@@ -99,10 +106,8 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
                 allowed[key][rows[key][i]] = true;
             }
         }
-        allowed[0][ALICE] = true;
-        allowed[0][BOB] = true;
-        allowed[1][DAVE] = true;
-        allowed[1][EVE] = true;
+        _allowContacts(0, true);
+        _allowContacts(1, true);
 
         targetContract(address(new TransferForwarder(this)));
     }
@@ -124,8 +129,40 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
         t[3] = L(NATIVE, 2000e6);
     }
 
+    /// @dev Key 0's other set: drops ALICE and WETH, adds CAROL, ETH at another rate.
+    function _tree0B() internal view returns (L[] memory t) {
+        t = new L[](4);
+        t[0] = L(BOB, 0);
+        t[1] = L(CAROL, 0);
+        t[2] = L(address(usdc), 1e18);
+        t[3] = L(NATIVE, 2500e6);
+    }
+
+    /// @dev Key 1's other set: drops DAVE, adds SAVINGS and WETH, ETH at another rate.
+    function _tree1B() internal view returns (L[] memory t) {
+        t = new L[](5);
+        t[0] = L(EVE, 0);
+        t[1] = L(SAVINGS, 0);
+        t[2] = L(address(usdc), 1e18);
+        t[3] = L(address(weth), 2800e6);
+        t[4] = L(NATIVE, 3500e6);
+    }
+
+    /// @dev The key's current tree. Every tree leads with its two contacts.
     function _treeOf(uint256 key) internal view returns (L[] memory) {
-        return key == 0 ? _tree0() : _tree1();
+        if (key == 0) return variant[0] == 0 ? _tree0() : _tree0B();
+        return variant[1] == 0 ? _tree1() : _tree1B();
+    }
+
+    function _otherTreeOf(uint256 key) internal view returns (L[] memory) {
+        if (key == 0) return variant[0] == 0 ? _tree0B() : _tree0();
+        return variant[1] == 0 ? _tree1B() : _tree1();
+    }
+
+    function _allowContacts(uint256 key, bool on) internal {
+        L[] memory t = _treeOf(key);
+        allowed[key][t[0].a] = on;
+        allowed[key][t[1].a] = on;
     }
 
     /// @dev The list's amounts: 1 USDC or 0.0001 ETH a row.
@@ -222,7 +259,9 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
     }
 
     function _rateOf(uint256 key, address token) internal view returns (uint256) {
-        return policy.rates(d.eoa, keys[key].keyHash, _epochOf(key), token);
+        return policy.rates(
+            d.eoa, keys[key].keyHash, policy.roots(d.eoa, keys[key].keyHash, _epochOf(key)), token
+        );
     }
 
     /// @dev After a landed batch by `key`: every pool address that gained is one the key may
@@ -280,10 +319,17 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             address token = tokens[r % 3];
-            // Mostly the key's own contacts, so sends land; the rest of the pool otherwise.
-            address to = r >> 8 & 3 != 0
-                ? (key == 0 ? (r >> 16 & 1 == 0 ? ALICE : BOB) : (r >> 16 & 1 == 0 ? DAVE : EVE))
-                : pool[(r >> 24) % pool.length];
+            // Half the key's current contacts, so sends land; a quarter the contacts of its other
+            // tree, remembered under a root no longer current; the rest anyone in the pool.
+            uint256 pick = r >> 8 & 3;
+            address to;
+            if (pick < 2) {
+                to = _treeOf(key)[r >> 16 & 1].a;
+            } else if (pick == 2) {
+                to = _otherTreeOf(key)[r >> 16 & 1].a;
+            } else {
+                to = pool[(r >> 24) % pool.length];
+            }
             s[i] = S(token, to, _amountFor(token, r >> 32));
         }
         ERC7821.Call[] memory c = new ERC7821.Call[](n + 1);
@@ -325,7 +371,7 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
         uint256 key = seed & 1;
         address recipient = feeTo[(seed >> 1) & 1];
         S[] memory s = new S[](1);
-        s[0] = S(address(usdc), key == 0 ? ALICE : DAVE, 1e6 + (seed >> 8) % 50e6);
+        s[0] = S(address(usdc), _treeOf(key)[0].a, 1e6 + (seed >> 8) % 50e6);
         ERC7821.Call[] memory c = new ERC7821.Call[](2);
         c[0] = _declare(_claims(key, s));
         c[1] = _sendCall(s[0]);
@@ -358,6 +404,21 @@ contract TransferPolicyInvariantsTest is TransferPolicyBase {
         ERC7821.Call memory c;
         c.to = address(policy);
         c.data = abi.encodeCall(TransferPolicy.approveDrops, (keys[key].keyHash, _listHashes(key)));
+        _runRoot(d, _one(c));
+    }
+
+    /// @dev The passkey moves the key's root to its other tree: contacts, rates and tokens
+    /// change in place, with the count, cap, fee receiver and lists kept.
+    function handleSetRoot(uint256 seed) external {
+        uint256 key = seed & 1;
+        _allowContacts(key, false);
+        variant[key] ^= 1;
+        _allowContacts(key, true);
+        ERC7821.Call memory c;
+        c.to = address(policy);
+        c.data = abi.encodeCall(
+            TransferPolicy.setRoot, (keys[key].keyHash, _root(_hashes(_treeOf(key))))
+        );
         _runRoot(d, _one(c));
     }
 

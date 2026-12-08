@@ -13,8 +13,9 @@ import {IthacaAccount} from "./IthacaAccount.sol";
 /// @notice A session key's plain sends: ERC-20 `transfer` and native sends to contacts the
 /// passkey committed to, or a drop list the passkey approved, sent through one pinned
 /// GasliteDrop. Everything counts against one USDC cap per day or month, at per-token rates the
-/// passkey signed at grant. Rows are keyed by the install epoch and written only by an admin
-/// context or by a proof against the grant's root. Immutable, no owner.
+/// passkey signed at grant. The root and drop approvals are keyed by the install epoch; contacts
+/// and rates are remembered per root, written only by a proof against it. The root, like drop
+/// approvals, is written only from an admin context. Immutable, no owner.
 /// @dev Every batch is `[declare(claims), ...sends]` or `[declare(claims), ...drop]`. `preCheck`
 /// only reads the batch's shape and leaves the recipients and tokens in transient storage;
 /// `declare`, the batch's first call, proves the claims and checks every recipient, rate and
@@ -128,13 +129,16 @@ contract TransferPolicy is IPolicyHook {
     mapping(address account => mapping(bytes32 keyHash => State)) public states;
     mapping(address account => mapping(bytes32 keyHash => mapping(uint256 epoch => bytes32))) public
         roots;
+    /// @dev Contacts and rates are remembered per root, not per epoch: each was proven against
+    /// exactly that root, so it holds again whenever that root is the key's current one, and
+    /// nothing remembered under any other root counts.
     mapping(
         address account
-            => mapping(bytes32 keyHash => mapping(uint256 epoch => mapping(address => bool)))
+            => mapping(bytes32 keyHash => mapping(bytes32 root => mapping(address => bool)))
     ) public recipients;
     mapping(
         address account
-            => mapping(bytes32 keyHash => mapping(uint256 epoch => mapping(address => uint256)))
+            => mapping(bytes32 keyHash => mapping(bytes32 root => mapping(address => uint256)))
     ) public rates;
     /// @dev Uses left of each drop list the passkey approved, by `dropHash`: one per approval,
     /// one spent per drop.
@@ -152,7 +156,9 @@ contract TransferPolicy is IPolicyHook {
     }
 
     /// @dev `initData` is `abi.encode(Period, uint64 cap, uint40 maxPerTransfer,
-    /// address feeReceiver, bytes32 root, bytes32[] dropHashes)`.
+    /// address feeReceiver, bytes32 root, bytes32[] dropHashes)`. A zero root proves nothing, so
+    /// the key has no contacts and no rates: no send passes, and neither does a drop, which needs
+    /// its token's rate. Only a fee to the pinned receiver can move.
     function onInstall(bytes32 keyHash, bytes calldata initData) external {
         _requireAdminContext();
         (
@@ -183,8 +189,21 @@ contract TransferPolicy is IPolicyHook {
         _approve(keyHash, st.epoch, hashes);
     }
 
-    /// @dev Bumps the epoch, so every remembered contact, stored rate and approved drop dies,
-    /// and clears the grant's fee receiver and end.
+    /// @dev Replaces the key's root of contacts and rates in place, from a passkey bundle, and
+    /// keeps everything else: the cap, the period and what it counted, the per-send cap, the fee
+    /// receiver, the grant's end, the epoch and every approved drop list. From the next batch
+    /// only the new root counts: a contact or rate it lacks is refused even if remembered under
+    /// the old one, and a token it rates again carries its new rate. A zero root means what it
+    /// means at install: no contacts and no rates.
+    function setRoot(bytes32 keyHash, bytes32 root) external {
+        _requireAdminContext();
+        State memory st = states[msg.sender][keyHash];
+        if (!st.installed) revert NotConfigured();
+        roots[msg.sender][keyHash][st.epoch] = root;
+    }
+
+    /// @dev Bumps the epoch, so the root and every approved drop die, and with the root every
+    /// remembered contact and stored rate; clears the grant's fee receiver and end.
     function onUninstall(bytes32 keyHash) external {
         _requireAdminContext();
         State storage st = states[msg.sender][keyHash];
@@ -225,15 +244,16 @@ contract TransferPolicy is IPolicyHook {
 
         if (block.timestamp > grants[msg.sender][keyHash].ends) revert GrantEnded();
         State memory st = states[msg.sender][keyHash];
-        _claim(keyHash, st.epoch, claims);
+        bytes32 root = roots[msg.sender][keyHash][st.epoch];
+        _claim(keyHash, root, claims);
 
-        mapping(address => bool) storage known = recipients[msg.sender][keyHash][st.epoch];
+        mapping(address => bool) storage known = recipients[msg.sender][keyHash][root];
         uint256 n = _tload(base + 2);
         for (uint256 i; i < n; ++i) {
             address to = address(uint160(_tload(base + 4 + i)));
             if (!known[to]) revert RecipientNotAllowed(to);
         }
-        mapping(address => uint256) storage r = rates[msg.sender][keyHash][st.epoch];
+        mapping(address => uint256) storage r = rates[msg.sender][keyHash][root];
         uint256 m = _tload(base + 3);
         for (uint256 j; j < m; ++j) {
             address token = address(uint160(_tload(base + _TOKENS_AT + 2 * j)));
@@ -278,7 +298,9 @@ contract TransferPolicy is IPolicyHook {
 
         (Entry[] memory entries, bool exact) = abi.decode(hookData, (Entry[], bool));
         State storage st = states[msg.sender][keyHash];
-        mapping(address => uint256) storage r = rates[msg.sender][keyHash][st.epoch];
+        // The root cannot change inside the key's own batch: `setRoot` needs an admin context.
+        mapping(address => uint256) storage r =
+            rates[msg.sender][keyHash][roots[msg.sender][keyHash][st.epoch]];
         uint256 usdc;
         for (uint256 j; j < entries.length; ++j) {
             Entry memory en = entries[j];
@@ -312,19 +334,18 @@ contract TransferPolicy is IPolicyHook {
         return DateTimeLib.dateToTimestamp(year, month, 1);
     }
 
-    function _claim(bytes32 keyHash, uint256 e, Claim[] calldata claims) internal {
-        bytes32 root = roots[msg.sender][keyHash][e];
+    function _claim(bytes32 keyHash, bytes32 root, Claim[] calldata claims) internal {
         for (uint256 i; i < claims.length; ++i) {
             Claim calldata c = claims[i];
             bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(c.addr, c.rate))));
             if (!MerkleProofLib.verifyCalldata(c.proof, root, leaf)) revert BadClaim(c.addr);
             if (c.rate == 0) {
-                recipients[msg.sender][keyHash][e][c.addr] = true;
+                recipients[msg.sender][keyHash][root][c.addr] = true;
                 continue;
             }
             // The same leaf again changes nothing, so it passes; another rate for a token
             // already rated would let the agent pick the cheaper one.
-            uint256 stored = rates[msg.sender][keyHash][e][c.addr];
+            uint256 stored = rates[msg.sender][keyHash][root][c.addr];
             if (stored == c.rate) continue;
             if (stored != 0) revert AlreadyClaimed(c.addr);
             // An ERC-721 without ERC-165 would pass `transfer` and `approve` shapes; one that
@@ -333,7 +354,7 @@ contract TransferPolicy is IPolicyHook {
                 (bool ok,) = _dropAllowance(c.addr);
                 if (!ok) revert NotERC20(c.addr);
             }
-            rates[msg.sender][keyHash][e][c.addr] = c.rate;
+            rates[msg.sender][keyHash][root][c.addr] = c.rate;
         }
     }
 
